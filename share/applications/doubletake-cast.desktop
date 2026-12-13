@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Cast to AirPlay (doubletake)
+GenericName=Cast Media
+Comment=Send a video URL or local file to an AirPlay receiver with doubletake
+Exec=doubletake-cast %u
+Icon=video-display
+Terminal=false
+Categories=AudioVideo;Video;Player;
+Keywords=cast;airplay;doubletake;stremio;stream;tv;
+MimeType=video/mp4;video/x-matroska;video/webm;video/x-msvideo;video/x-ms-wmv;video/quicktime;video/mpeg;video/mp2t;video/x-flv;video/ogg;video/3gpp;
+StartupNotify=false

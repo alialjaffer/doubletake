@@ -1,0 +1,19 @@
+[Unit]
+Description=doubletake cast HTTP endpoint (loopback only)
+Documentation=https://github.com/omarroth/doubletake
+# The wrapper needs the daemon; starting the endpoint can start the daemon too.
+Wants=doubletake.service
+After=doubletake.service
+
+[Service]
+Type=simple
+# Installed paths for the no-root layout: copy both binaries to ~/.local/bin.
+# Use /usr/local/bin or /usr/bin paths instead if that is where they live.
+ExecStart=%h/.local/bin/doubletake-cast-server -addr 127.0.0.1:8765 -cast %h/.local/bin/doubletake-cast
+Restart=on-failure
+RestartSec=5
+# The server only runs the cast wrapper; it needs no privilege changes.
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target
