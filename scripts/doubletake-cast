@@ -59,7 +59,25 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 VERSION = "mpv 0.38.0 (dt-cast shim) Copyright (c) 2000-2024 mpv/MPlayer502 contributors"
-DOUBLETABLE = os.environ.get("DOUBLETAKE_BIN") or shutil.which("doubletake") or "doubletake"
+
+
+def find_tool(name):
+    """Locate a helper binary even from GUI-launched processes, whose PATH
+    often lacks ~/.local/bin and Homebrew (macOS launchd PATH is minimal)."""
+    found = shutil.which(name)
+    if found:
+        return found
+    home = os.path.expanduser("~")
+    for cand in (os.path.join(home, ".local", "bin", name),
+                 "/opt/homebrew/bin/" + name,
+                 "/usr/local/bin/" + name,
+                 "/usr/bin/" + name):
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+DOUBLETABLE = os.environ.get("DOUBLETAKE_BIN") or find_tool("doubletake") or "doubletake"
 PROG = os.path.basename(sys.argv[0]) or "doubletake-cast"
 
 _log_lock = threading.Lock()
@@ -134,7 +152,7 @@ def needs_resolution(url):
 
 
 def resolve_with_ytdlp(url):
-    binary = shutil.which("yt-dlp")
+    binary = find_tool("yt-dlp")
     if not binary:
         log("yt-dlp not found on PATH; casting the page URL directly (will fail)")
         return None

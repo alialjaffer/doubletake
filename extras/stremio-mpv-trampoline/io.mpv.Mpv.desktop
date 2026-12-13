@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=MPV
+GenericName=Video Player (doubletake cast trampoline)
+Exec=mpv %U
+Icon=mpv
+Terminal=false
+Categories=AudioVideo;Player;Video;
+MimeType=video/x-matroska;video/mp4;video/x-msvideo;video/mpeg;application/x-matroska;

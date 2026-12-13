@@ -1,0 +1,14 @@
+#!/bin/sh
+# io.mpv.Mpv trampoline.
+#
+# Stremio's streaming server resolves its "MPV" external player on Linux by
+# looking for a Flatpak app with id "io.mpv.Mpv" (note the lowercase v: the
+# real Flatpak is io.mpv.MPV, so this slot can never collide). When the user
+# picks MPV as the external player, server.js runs:
+#
+#   flatpak-spawn --host flatpak run io.mpv.Mpv <mpv args...> <url>
+#
+# This app exists only to land that invocation on the host, where dt-cast
+# (doubletake-cast in mpv mode) casts the stream to the TV instead of
+# opening a local player window.
+exec flatpak-spawn --host "$HOME/bin/dt-cast" "$@"

@@ -322,11 +322,15 @@ Status at 2026-12-13 (all landed on `main` unless noted):
   `-extend` / `Config.VirtualMonitor` requests portal source type VIRTUAL (4)
   when `AvailableSourceTypes` advertises it (live value here: 7), else falls
   back to MONITOR with a log line. Not yet eyed on a real extended desktop.
-- **P4 Stremio: DONE except one-click in-app.** Cast-from-URL (1) and the
-  loopback endpoint (3) shipped. (2) external-player-in-Stremio-UI does not
-  exist on Linux: the only upstream hook is a Windows-only `vlc://` deep link
-  in stremio-shell-ng. A one-click button means forking shell-ng (Rust) - not
-  done; clipboard/manual dt-cast is the working route.
+- **P4 Stremio: DONE except a purpose-built UI button.** Cast-from-URL (1)
+  and the loopback endpoint (3) shipped. For (2): Stremio's server.js resolves
+  its "MPV" external player on Linux to the Flatpak app id `io.mpv.Mpv`
+  (lowercase v - the real app is `io.mpv.MPV`, so the slot is permanently
+  free). `extras/stremio-mpv-trampoline/` builds a 2 KB Flatpak with that id
+  whose only job is to trampoline to the host's dt-cast, so choosing MPV in
+  Stremio casts to the TV with no Stremio source changes. Verified:
+  discovery symlink + `flatpak run io.mpv.Mpv` reaches dt-cast. Live
+  in-Stremio click-through still to be confirmed with the TV awake.
 - **P5 HDR: PARTIAL.** Encoder/colorimetry slice landed: `-hdr` (media only)
   selects NVENC Main10 + P010_10LE + BT.2020/PQ caps, gated off by default.
   Still missing: SETUP HDR-mode negotiation (receiver `/info` HDRSupportedModes
