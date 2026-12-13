@@ -96,6 +96,38 @@ def log(*args):
         print(msg, file=sys.stderr, flush=True)
 
 
+def local_ip_set():
+    """This machine's own IPv4 addresses.
+
+    A machine with an AirPlay receiver advertises itself in discovery, and
+    "first free device" then picks the sender itself - pairing with itself
+    fails. Default target resolution skips anything that is us."""
+    ips = set()
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ips.add(info[4][0])
+    except OSError:
+        pass
+    try:
+        probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        probe.connect(("192.168.8.182", 80))
+        ips.add(probe.getsockname()[0])
+        probe.close()
+    except OSError:
+        pass
+    return ips
+
+
+def pick_remote_device(devices):
+    """First advertised device that is not this machine, else None."""
+    local = local_ip_set()
+    for device in devices or []:
+        ip = device.get("ip") or ""
+        if ip and ip not in local:
+            return ip
+    return ""
+
+
 def mask_url(url):
     return re.sub(r"[?#].*$", "?…", str(url or ""))
 
@@ -367,6 +399,15 @@ class Cast:
     def _ctl(self, *args, timeout=60):
         return run_doubletake(doubletake_argv(None, args), timeout=timeout)
 
+    def _ctl_json(self, args, timeout=30):
+        proc = self._ctl(*args, timeout=timeout)
+        if proc is None or proc.returncode != 0 or not (proc.stdout or "").strip():
+            return None
+        try:
+            return json.loads(proc.stdout)
+        except ValueError:
+            return None
+
     def play(self, url, headers=None):
         with self.lock:
             if headers:
@@ -375,6 +416,11 @@ class Cast:
                 resolved = resolve_with_ytdlp(url)
                 if resolved:
                     url = resolved
+            if not self.target:
+                resp = self._ctl_json(["devices"])
+                picked = pick_remote_device((resp or {}).get("devices"))
+                if picked:
+                    self.target = picked
             self.stop()
             local = self.proxy.local_url(url)
             args = ["play", local] + ([self.target] if self.target else [])
@@ -796,7 +842,7 @@ class Cli:
             devices = json.loads(proc.stdout or "{}").get("devices") or []
         except ValueError:
             devices = []
-        ip = devices[0].get("ip") if devices else ""
+        ip = pick_remote_device(devices)
         if not ip:
             self.fail("no AirPlay receivers found; pass TARGET or set DOUBLETAKE_TARGET")
         return ip
