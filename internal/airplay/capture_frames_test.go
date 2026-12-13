@@ -38,8 +38,8 @@ type captureFrame struct {
 }
 
 // TestCapturePipelineFrameVerification encodes known patterns through the
-// system-memory capture pipeline this package ships, decodes the bitstream with
-// ffmpeg, and asserts the luma values a correct BT.709 TV-range encode produces.
+// capture pipelines this package ships, decodes the bitstream with ffmpeg, and
+// asserts the luma values a correct BT.709 TV-range encode produces.
 //
 // A pipeline that merely starts and streams bytes proves nothing: NVENC fills
 // any CBR target with black without complaining, which is how the GL capture
@@ -63,6 +63,85 @@ func TestCapturePipelineFrameVerification(t *testing.T) {
 	if err != nil {
 		t.Skip("ffprobe is required to inspect the bitstream colorimetry")
 	}
+	encoder := captureTestEncoder(t)
+
+	for _, plan := range []struct {
+		name string
+		mode waylandPipelineMode
+	}{
+		{"system", waylandPipelineSystemMemory},
+		{"gl", waylandPipelineGLScale},
+	} {
+		plan := plan
+		if plan.mode == waylandPipelineGLScale {
+			if !glWaylandCaptureEnabled() {
+				t.Logf("skipping the GL plan: set DOUBLETAKE_GL_CAPTURE=1 or run scripts/verify-capture-frames.sh --gl")
+				continue
+			}
+			for _, element := range glWaylandElements {
+				if !hasGstElement(element) {
+					t.Skipf("GStreamer element %s is unavailable", element)
+				}
+			}
+			// The verification runs headless, so pin a GL platform that has no
+			// window. A real session keeps its own platform.
+			if os.Getenv("GST_GL_PLATFORM") == "" {
+				t.Setenv("GST_GL_PLATFORM", "egl")
+			}
+			if os.Getenv("GST_GL_WINDOW") == "" {
+				t.Setenv("GST_GL_WINDOW", "surfaceless")
+			}
+		}
+
+		// The portal delivers a packed RGB buffer at the desktop size; the canvas
+		// is the receiver's 4K panel, so this also exercises the upscale.
+		const sourceWidth, sourceHeight = 2560, 1440
+
+		t.Run(plan.name+"/white", func(t *testing.T) {
+			frames := encodeCapturePattern(t, ffmpeg, encoder, plan.mode, "white", sourceWidth, sourceHeight)
+			checkCanvasColorimetry(t, ffprobe, frames.bitstream)
+			for index, frame := range frames.frames {
+				if low, high := lumaRange(frame.luma); low < 232 || high > 236 {
+					t.Fatalf("frame %d of a white frame is not BT.709 white (want luma 235): %d..%d", index, low, high)
+				}
+			}
+		})
+
+		t.Run(plan.name+"/black", func(t *testing.T) {
+			frames := encodeCapturePattern(t, ffmpeg, encoder, plan.mode, "black", sourceWidth, sourceHeight)
+			for index, frame := range frames.frames {
+				if low, high := lumaRange(frame.luma); low > 18 || high > 18 {
+					t.Fatalf("frame %d of a black frame is not BT.709 black (want luma 16): %d..%d", index, low, high)
+				}
+			}
+		})
+
+		// A source with a different aspect ratio must be letterboxed, not
+		// stretched: the bars are black and the picture keeps its shape. A 4:3
+		// source into a 16:9 canvas is pillarboxed, so the bars run the full
+		// height at both edges.
+		t.Run(plan.name+"/letterbox", func(t *testing.T) {
+			frames := encodeCapturePattern(t, ffmpeg, encoder, plan.mode, "white", 1440, 1080)
+			for index, frame := range frames.frames {
+				row := (frame.height / 2) * frame.width
+				for _, column := range []int{0, frame.width - 1} {
+					if bar := frame.luma[row+column]; bar > 18 {
+						t.Fatalf("frame %d letterbox bar at column %d has luma %d, want black (16)", index, column, bar)
+					}
+				}
+				center := frame.luma[row+frame.width/2]
+				if center < 232 {
+					t.Fatalf("frame %d picture centre luma = %d, want white (235)", index, center)
+				}
+			}
+		})
+	}
+}
+
+// captureTestEncoder selects the encoder the way production does, so the
+// verified pipeline carries the shipped bitrate, GOP, and preset settings.
+func captureTestEncoder(t *testing.T) encoderResult {
+	t.Helper()
 
 	cfg := CaptureConfig{
 		VideoCodec: VideoCodecHEVC,
@@ -79,48 +158,7 @@ func TestCapturePipelineFrameVerification(t *testing.T) {
 	if encoder.name != "nvh265enc" {
 		t.Skipf("expected nvh265enc, selected %s", encoder.name)
 	}
-
-	// The portal delivers a packed RGB buffer at the desktop size; the canvas is
-	// the receiver's 4K panel, so this also exercises the upscale.
-	const sourceWidth, sourceHeight = 2560, 1440
-
-	t.Run("white", func(t *testing.T) {
-		frames := encodeCapturePattern(t, ffmpeg, encoder, "white", sourceWidth, sourceHeight)
-		checkCanvasColorimetry(t, ffprobe, frames.bitstream)
-		for index, frame := range frames.frames {
-			if low, high := lumaRange(frame.luma); low < 232 || high > 236 {
-				t.Fatalf("frame %d of a white frame is not BT.709 white (want luma 235): %d..%d", index, low, high)
-			}
-		}
-	})
-
-	t.Run("black", func(t *testing.T) {
-		frames := encodeCapturePattern(t, ffmpeg, encoder, "black", sourceWidth, sourceHeight)
-		for index, frame := range frames.frames {
-			if low, high := lumaRange(frame.luma); low > 18 || high > 18 {
-				t.Fatalf("frame %d of a black frame is not BT.709 black (want luma 16): %d..%d", index, low, high)
-			}
-		}
-	})
-
-	// A source with a different aspect ratio must be letterboxed, not stretched:
-	// the bars are black and the picture keeps its shape. A 4:3 source into a 16:9
-	// canvas is pillarboxed, so the bars run the full height at both edges.
-	t.Run("letterbox", func(t *testing.T) {
-		frames := encodeCapturePattern(t, ffmpeg, encoder, "white", 1440, 1080)
-		for index, frame := range frames.frames {
-			row := (frame.height / 2) * frame.width
-			for _, column := range []int{0, frame.width - 1} {
-				if bar := frame.luma[row+column]; bar > 18 {
-					t.Fatalf("frame %d letterbox bar at column %d has luma %d, want black (16)", index, column, bar)
-				}
-			}
-			center := frame.luma[row+frame.width/2]
-			if center < 232 {
-				t.Fatalf("frame %d picture centre luma = %d, want white (235)", index, center)
-			}
-		}
-	})
+	return encoder
 }
 
 type encodedCapture struct {
@@ -128,12 +166,12 @@ type encodedCapture struct {
 	frames    []captureFrame
 }
 
-// encodeCapturePattern runs the shipped system-memory capture pipeline with a
-// videotestsrc source in place of the portal stream, then decodes the result.
-func encodeCapturePattern(t *testing.T, ffmpeg string, encoder encoderResult, pattern string, sourceWidth, sourceHeight int) encodedCapture {
+// encodeCapturePattern runs a shipped capture pipeline with a videotestsrc
+// source in place of the portal stream, then decodes the result.
+func encodeCapturePattern(t *testing.T, ffmpeg string, encoder encoderResult, mode waylandPipelineMode, pattern string, sourceWidth, sourceHeight int) encodedCapture {
 	t.Helper()
 
-	args := captureArgsForSyntheticSource(t, encoder, pattern, sourceWidth, sourceHeight, captureFrameTestBytes, false)
+	args := captureArgsForSyntheticSource(t, encoder, mode, pattern, sourceWidth, sourceHeight, captureFrameTestBytes, false)
 	t.Logf("capture pipeline: gst-launch-1.0 %s", strings.Join(args, " "))
 
 	path := filepath.Join(t.TempDir(), "capture.h265")
@@ -176,13 +214,19 @@ func encodeCapturePattern(t *testing.T, ffmpeg string, encoder encoderResult, pa
 	}
 }
 
-// captureArgsForSyntheticSource takes the argv of the production pipeline and
-// swaps only its pipewiresrc stage for a synthetic source of the same shape.
-// Every other element, caps string, and property is exactly what ships.
-func captureArgsForSyntheticSource(t *testing.T, encoder encoderResult, pattern string, sourceWidth, sourceHeight, buffers int, live bool) []string {
+// captureArgsForSyntheticSource takes the argv of a shipped pipeline and swaps
+// only its pipewiresrc stage for a synthetic source of the same shape. Every
+// other element, caps string, and property is exactly what ships.
+func captureArgsForSyntheticSource(t *testing.T, encoder encoderResult, mode waylandPipelineMode, pattern string, sourceWidth, sourceHeight, buffers int, live bool) []string {
 	t.Helper()
 
-	shipped := buildSystemWaylandVideoPipeline(0, 0, captureFrameTestFPS, encoder, captureFrameTestWidth, captureFrameTestHeight, false)
+	var shipped []string
+	switch mode {
+	case waylandPipelineGLScale:
+		shipped = buildGLWaylandVideoPipeline(0, 0, captureFrameTestFPS, encoder, captureFrameTestWidth, captureFrameTestHeight, false)
+	default:
+		shipped = buildSystemWaylandVideoPipeline(0, 0, captureFrameTestFPS, encoder, captureFrameTestWidth, captureFrameTestHeight, false)
+	}
 	if len(shipped) < 3 || shipped[0] != "--quiet" || shipped[1] != "pipewiresrc" {
 		t.Fatalf("unexpected capture pipeline prefix: %v", shipped)
 	}

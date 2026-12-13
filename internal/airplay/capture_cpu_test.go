@@ -55,16 +55,32 @@ func TestCapturePipelineCPUBudget(t *testing.T) {
 	// A long num-buffers keeps the source alive for the whole measurement; each
 	// run is bounded by its deadline instead.
 	const buffers = 30 * 120
-	after := captureArgsForSyntheticSource(t, encoder, "18", captureCPUSourceW, captureCPUSourceH, buffers, true)
-	before := previousSystemPipelineArgs(t, encoder, "18", captureCPUSourceW, captureCPUSourceH, buffers)
-
-	for _, variant := range []struct {
+	variants := []struct {
 		name string
 		args []string
 	}{
-		{"before", before},
-		{"after", after},
-	} {
+		{"before", previousSystemPipelineArgs(t, encoder, "18", captureCPUSourceW, captureCPUSourceH, buffers)},
+		{"after", captureArgsForSyntheticSource(t, encoder, waylandPipelineSystemMemory, "18", captureCPUSourceW, captureCPUSourceH, buffers, true)},
+	}
+	if glWaylandCaptureEnabled() {
+		for _, element := range glWaylandElements {
+			if !hasGstElement(element) {
+				t.Skipf("GStreamer element %s is unavailable", element)
+			}
+		}
+		if os.Getenv("GST_GL_PLATFORM") == "" {
+			t.Setenv("GST_GL_PLATFORM", "egl")
+		}
+		if os.Getenv("GST_GL_WINDOW") == "" {
+			t.Setenv("GST_GL_WINDOW", "surfaceless")
+		}
+		variants = append(variants, struct {
+			name string
+			args []string
+		}{"gl", captureArgsForSyntheticSource(t, encoder, waylandPipelineGLScale, "18", captureCPUSourceW, captureCPUSourceH, buffers, true)})
+	}
+
+	for _, variant := range variants {
 		cpu, wall := measureCaptureCPU(t, variant.args)
 		t.Logf("%-6s %.0f%% of one core (%.2fs CPU in %.1fs wall, %dx%d@%d)",
 			variant.name, 100*cpu.Seconds()/wall.Seconds(), cpu.Seconds(), wall.Seconds(),

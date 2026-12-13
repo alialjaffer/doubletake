@@ -7,8 +7,19 @@
 # reproducible: internal/airplay/capture_cpu_test.go keeps the pre-change stage
 # order as an explicit baseline.
 #
-# Usage: scripts/measure-capture-cpu.sh
+# Usage: scripts/measure-capture-cpu.sh [--gl] [go test flags]
+#
+#   --gl  also measure the opt-in GL scaling plan (DOUBLETAKE_GL_CAPTURE=1)
 set -eu
+
+gl_capture=
+while [ $# -gt 0 ]; do
+    case $1 in
+    --gl) gl_capture=1; shift ;;
+    --) shift; break ;;
+    *) break ;;
+    esac
+done
 
 cd "$(dirname "$0")/.."
 
@@ -31,6 +42,7 @@ command -v gst-launch-1.0 >/dev/null 2>&1 || {
 
 # Each variant is measured for 20s of live video; allow for both plus build time.
 DOUBLETAKE_MEASURE_CAPTURE_CPU=1 \
+    DOUBLETAKE_GL_CAPTURE="${gl_capture:-0}" \
     go test ./internal/airplay -count=1 -v \
     -run '^TestCapturePipelineCPUBudget$' \
     -timeout 10m "$@"

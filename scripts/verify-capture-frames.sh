@@ -13,8 +13,19 @@
 #
 # and that the bitstream carries bt709 / tv range colorimetry.
 #
-# Usage: scripts/verify-capture-frames.sh [-timeout 120s] [-v]
+# Usage: scripts/verify-capture-frames.sh [--gl] [go test flags]
+#
+#   --gl  also verify the opt-in GL scaling plan (DOUBLETAKE_GL_CAPTURE=1)
 set -eu
+
+gl_capture=
+while [ $# -gt 0 ]; do
+    case $1 in
+    --gl) gl_capture=1; shift ;;
+    --) shift; break ;;
+    *) break ;;
+    esac
+done
 
 cd "$(dirname "$0")/.."
 
@@ -42,6 +53,7 @@ if ! gst-inspect-1.0 nvh265enc >/dev/null 2>&1; then
 fi
 
 DOUBLETAKE_VERIFY_CAPTURE_FRAMES=1 \
+    DOUBLETAKE_GL_CAPTURE="${gl_capture:-0}" \
     go test ./internal/airplay -count=1 -v \
     -run '^TestCapturePipelineFrameVerification$' \
     -timeout 10m "$@"

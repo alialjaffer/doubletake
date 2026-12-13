@@ -1752,3 +1752,101 @@ func TestH264TestCaptureStartupProbePreservesRealGStreamerOutput(t *testing.T) {
 		}
 	}
 }
+
+func TestGLWaylandPlanIsOptIn(t *testing.T) {
+	stubPipeWireProvideClock(t, true)
+	encoder := encoderResult{parts: gstStage{"nvh265enc"}, rawFormat: "NV12", codec: VideoCodecHEVC}
+	allElements := func(string) bool { return true }
+
+	t.Setenv("DOUBLETAKE_GL_CAPTURE", "")
+	if glWaylandCaptureEnabled() {
+		t.Fatal("GL capture must stay opt-in")
+	}
+	if canBuildGLWaylandVideoPipeline(encoder, allElements) {
+		t.Fatal("GL plan was offered without an explicit opt-in")
+	}
+	for _, plan := range waylandCapturePlans(encoder, allElements) {
+		if plan.mode == waylandPipelineGLScale {
+			t.Fatalf("capture plans include the GL plan without an opt-in: %v", plan)
+		}
+	}
+
+	t.Setenv("DOUBLETAKE_GL_CAPTURE", "1")
+	if !glWaylandCaptureEnabled() {
+		t.Fatal("DOUBLETAKE_GL_CAPTURE=1 did not enable the GL plan")
+	}
+	if !canBuildGLWaylandVideoPipeline(encoder, allElements) {
+		t.Fatal("GL plan was not offered with every GL element installed")
+	}
+	// A layout GL cannot render must keep the CPU plan: the GL plan downloads
+	// NV12 and has no conversion back to an arbitrary encoder layout.
+	if canBuildGLWaylandVideoPipeline(encoderResult{rawFormat: "I420"}, allElements) {
+		t.Fatal("GL plan was offered for an encoder layout GL cannot produce")
+	}
+	for _, element := range glWaylandElements {
+		missing := element
+		has := func(name string) bool { return name != missing }
+		if canBuildGLWaylandVideoPipeline(encoder, has) {
+			t.Fatalf("GL plan was offered without %s", missing)
+		}
+	}
+}
+
+func TestGLWaylandPipelineKeepsAspectFitAndDownloadBoundary(t *testing.T) {
+	t.Setenv("DOUBLETAKE_GL_CAPTURE", "1")
+	stubPipeWireProvideClock(t, true)
+	encoder := encoderResult{parts: gstStage{"nvh265enc"}, rawFormat: "NV12", codec: VideoCodecHEVC}
+	pipeline := buildGLWaylandVideoPipeline(3, 42, 30, encoder, 1920, 1080, false)
+	joined := strings.Join(pipeline, " ")
+
+	for _, required := range []string{
+		// The portal's packed RGB buffers cannot be imported by GL on the driver
+		// tested here, so the frame reaches GL as NV12.
+		"videoconvert ! video/x-raw,format=NV12,colorimetry=bt709",
+		"glupload",
+		// glcolorscale has no add-borders equivalent, so the fit is the mixer's:
+		// it letterboxes or pillarboxes into the canvas over black.
+		"glvideomixer name=doubletake-mix background=black sink_0::sizing-policy=keep-aspect-ratio " +
+			"sink_0::width=1920 sink_0::height=1080 sink_0::xalign=0.5 sink_0::yalign=0.5",
+		"video/x-raw(memory:GLMemory),format=RGBA,width=1920,height=1080,framerate=30/1",
+		"video/x-raw(memory:SystemMemory),format=NV12,width=1920,height=1080,colorimetry=bt709",
+		"compositor force-live=true ignore-inactive-pads=true background=black",
+		"video/x-raw,format=NV12,width=1920,height=1080,pixel-aspect-ratio=1/1,framerate=30/1,colorimetry=bt709",
+		"queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream",
+		"videorate name=doubletake-rate drop-only=true skip-to-first=true",
+		"nvh265enc",
+	} {
+		if !strings.Contains(joined, required) {
+			t.Fatalf("GL pipeline is missing %q: %s", required, joined)
+		}
+	}
+
+	order := []string{"videoconvert", "glupload", "glvideomixer", "gldownload", "compositor", "nvh265enc"}
+	previous := -1
+	for _, token := range order {
+		index := strings.Index(joined, token)
+		if index <= previous {
+			t.Fatalf("GL pipeline is out of order at %q: %s", token, joined)
+		}
+		previous = index
+	}
+	// Zero-copy GL memory into the encoder renders black on this driver.
+	if strings.Contains(joined, "memory:GLMemory) ! nvh265enc") {
+		t.Fatalf("GL pipeline feeds GL memory straight to the encoder: %s", joined)
+	}
+}
+
+func TestGLWaylandPipelineWithoutCanvasUsesSystemMemory(t *testing.T) {
+	t.Setenv("DOUBLETAKE_GL_CAPTURE", "1")
+	encoder := encoderResult{parts: gstStage{"nvh265enc"}, rawFormat: "NV12", codec: VideoCodecHEVC}
+	plan := waylandCapturePlan{encoder: encoder, mode: waylandPipelineGLScale}
+	got := strings.Join(buildWaylandVideoPipelineForPlan(3, 42, 30, plan, 0, 0, false), " ")
+	for _, unwanted := range []string{"glvideomixer", "glupload", "gldownload"} {
+		if strings.Contains(got, unwanted) {
+			t.Fatalf("GL plan was used without a receiver canvas to fit into (%s): %s", unwanted, got)
+		}
+	}
+	if !strings.Contains(got, "videoconvert") {
+		t.Fatalf("canvas-less capture must keep the CPU staging path: %s", got)
+	}
+}

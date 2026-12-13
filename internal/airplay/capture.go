@@ -901,6 +901,7 @@ const (
 	waylandPipelineSystemMemory waylandPipelineMode = iota
 	waylandPipelineVAMemory
 	waylandPipelineVAPostprocPlainRaw
+	waylandPipelineGLScale
 )
 
 type waylandCapturePlan struct {
@@ -918,6 +919,8 @@ func (p waylandCapturePlan) String() string {
 		return encoder + " with native VA frame import"
 	case waylandPipelineVAPostprocPlainRaw:
 		return encoder + " with VA scaling to plain raw video"
+	case waylandPipelineGLScale:
+		return encoder + " with GL frame scaling"
 	default:
 		return encoder + " with system-memory frame staging"
 	}
@@ -1179,6 +1182,12 @@ func waylandCapturePlans(encoder encoderResult, hasElement func(string) bool) []
 		// cannot import the portal's DMA-BUF or map its new output.
 		plans = append(plans, waylandCapturePlan{encoder: encoder, mode: waylandPipelineVAPostprocPlainRaw})
 	}
+	if canBuildGLWaylandVideoPipeline(encoder, hasElement) {
+		// Opt-in: scaling and the aspect fit run in GL. See
+		// buildGLWaylandVideoPipeline for why the source is converted to NV12
+		// before it is uploaded.
+		plans = append(plans, waylandCapturePlan{encoder: encoder, mode: waylandPipelineGLScale})
+	}
 	// vah264enc accepts both VAMemory and ordinary NV12. A failed VA import
 	// can therefore fall back to a CPU-owned frame without changing the selected
 	// encoder backend. Every other encoder has only its normal system-memory plan.
@@ -1255,6 +1264,94 @@ func buildSystemStagedVideoPipeline(source gstStage, encoder encoderResult, maxW
 	return appendGstVideoEncoding(args, encoder, timestampedOutput)
 }
 
+// glWaylandCaptureEnabled reports whether the opt-in GL capture plan may be
+// used. GStreamer's GL stack is driver dependent and can emit black frames
+// without any error on some NVIDIA/EGL combinations, so the plan never runs
+// unless it is asked for explicitly. Verify it with
+// scripts/verify-capture-frames.sh --gl before enabling it.
+func glWaylandCaptureEnabled() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("DOUBLETAKE_GL_CAPTURE"))) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
+}
+
+// glWaylandElements are the elements the GL scaling plan needs. There is no
+// glvideoscale; glvideomixer is the only installed GL element that scales and
+// can fit an image into a canvas while preserving its aspect ratio.
+var glWaylandElements = []string{"glupload", "glcolorconvert", "glvideomixer", "gldownload"}
+
+// canBuildGLWaylandVideoPipeline reports whether the opt-in GL plan applies.
+// The plan downloads its frames before the encoder, so it works with any encoder
+// whose input layout GL can render; that means NV12 today.
+func canBuildGLWaylandVideoPipeline(encoder encoderResult, hasElement func(string) bool) bool {
+	if !glWaylandCaptureEnabled() || hasElement == nil || encoder.rawFormat != "NV12" {
+		return false
+	}
+	for _, element := range glWaylandElements {
+		if !hasElement(element) {
+			return false
+		}
+	}
+	return true
+}
+
+// buildGLWaylandVideoPipeline converts the portal frame to NV12 on the CPU and
+// then scales, fits, and color-converts it in GL memory. The CPU conversion is
+// not optional: glupload's EGLImage import of the packed RGB buffers this
+// portal delivers produces black frames on the NVIDIA driver tested here, while
+// planar NV12 imports and renders correctly. Doing that one conversion at the
+// source size and the upscale in GL still costs less than scaling on the CPU
+// (scripts/measure-capture-cpu.sh: 62% of one core instead of 76% at
+// 3840x2160@30 from a 2560x1440 source).
+//
+// glvideomixer owns the aspect fit: its pad sizing policy letterboxes or
+// pillarboxes into the receiver canvas over a black background, which
+// glcolorscale cannot do. Samples are downloaded before the cadence compositor
+// because that element is system memory only, and because nvh265enc's own GL
+// import of GLMemory renders black on this driver.
+func buildGLWaylandVideoPipeline(fd int, nodeID uint32, fps int, encoder encoderResult, maxWidth, maxHeight int, timestampedOutput bool) []string {
+	canvasWidth, canvasHeight := maxWidth&^1, maxHeight&^1
+	if canvasWidth < 2 || canvasHeight < 2 {
+		// Without a receiver canvas the fit has no target; use the CPU plan
+		// instead of silently stretching to the source size.
+		return buildSystemWaylandVideoPipeline(fd, nodeID, fps, encoder, maxWidth, maxHeight, timestampedOutput)
+	}
+
+	args := append([]string{"--quiet"}, pipeWireVideoSourceStage(fd, nodeID, fps, false)...)
+	args = appendGstStage(args, gstStage{"video/x-raw(ANY),pixel-aspect-ratio=1/1"})
+	args = appendGstStage(args, gstStage{"videoconvert"})
+	args = appendGstStage(args, gstStage{fmt.Sprintf("video/x-raw,format=NV12,%s", captureColorimetry)})
+	// pipewiresrc reports SPA_META_VideoTransform as image orientation, which has
+	// to be applied before the frame is fitted to the canvas.
+	args = appendGstStage(args, gstStage{"videoflip", "video-direction=auto"})
+	args = appendGstStage(args, gstStage{"glupload"})
+	args = appendGstStage(args, gstStage{"glcolorconvert"})
+	args = appendGstStage(args, gstStage{"video/x-raw(memory:GLMemory),format=RGBA"})
+	args = appendGstStage(args, gstStage{
+		"glvideomixer", "name=doubletake-mix", "background=black",
+		"sink_0::sizing-policy=keep-aspect-ratio",
+		fmt.Sprintf("sink_0::width=%d", canvasWidth),
+		fmt.Sprintf("sink_0::height=%d", canvasHeight),
+		"sink_0::xalign=0.5", "sink_0::yalign=0.5",
+	})
+	glCanvas := fmt.Sprintf("video/x-raw(memory:GLMemory),format=RGBA,width=%d,height=%d,framerate=%d/1", canvasWidth, canvasHeight, fps)
+	args = appendGstStage(args, gstStage{glCanvas})
+	args = appendGstStage(args, gstStage{"glcolorconvert"})
+	args = appendGstStage(args, gstStage{fmt.Sprintf("video/x-raw(memory:GLMemory),format=NV12,width=%d,height=%d", canvasWidth, canvasHeight)})
+	args = appendGstStage(args, gstStage{"gldownload"})
+	// Pin system memory explicitly: without it gldownload may hand GL memory
+	// straight to the encoder, whose GL import renders black here.
+	args = appendGstStage(args, gstStage{fmt.Sprintf("video/x-raw(memory:SystemMemory),format=NV12,width=%d,height=%d,%s", canvasWidth, canvasHeight, captureColorimetry)})
+	for _, stage := range waylandLiveCadenceStages(encoder.rawFormat, maxWidth, maxHeight, fps) {
+		args = appendGstStage(args, stage)
+	}
+	args = appendGstStage(args, lowLatencyVideoQueueStage())
+	return appendGstVideoEncoding(args, encoder, timestampedOutput)
+}
+
 // buildVAPostprocPlainRawWaylandVideoPipeline imports and orients a portal frame
 // with VA, then requests a freshly allocated plain video/x-raw result. Drivers
 // may expose that result as ordinary memory or a CPU-mappable VA allocation;
@@ -1305,6 +1402,8 @@ func buildWaylandVideoPipelineForPlan(fd int, nodeID uint32, fps int, plan wayla
 		return buildVAWaylandVideoPipeline(fd, nodeID, fps, plan.encoder, maxWidth, maxHeight, timestampedOutput)
 	case waylandPipelineVAPostprocPlainRaw:
 		return buildVAPostprocPlainRawWaylandVideoPipeline(fd, nodeID, fps, plan.encoder, maxWidth, maxHeight, timestampedOutput)
+	case waylandPipelineGLScale:
+		return buildGLWaylandVideoPipeline(fd, nodeID, fps, plan.encoder, maxWidth, maxHeight, timestampedOutput)
 	default:
 		return buildSystemWaylandVideoPipeline(fd, nodeID, fps, plan.encoder, maxWidth, maxHeight, timestampedOutput)
 	}

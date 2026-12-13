@@ -69,6 +69,17 @@ BGRx synthetic source (what the portal delivers on this desktop).
 scripts/measure-capture-cpu.sh
 ```
 
+The capture path also has an opt-in GL scaling plan, enabled with
+`DOUBLETAKE_GL_CAPTURE=1`. It converts the portal frame to NV12 on the CPU (the
+NVIDIA EGL import of packed RGB produces black frames) and then fits, scales, and
+color-converts in GL. Both scripts accept `--gl` to cover it; do that before
+enabling it, because a GL driver can emit black frames without any error.
+
+```sh
+scripts/verify-capture-frames.sh --gl
+scripts/measure-capture-cpu.sh --gl
+```
+
 For a manual loopback test:
 
 ```sh
