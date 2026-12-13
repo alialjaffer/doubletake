@@ -33,10 +33,17 @@ capture requirements, and troubleshooting.
   out around 12 Mbit/s@30fps for 4K on the test host.
   `scripts/verify-capture-frames.sh` asserts decoded luma values so a pipeline
   that merely *starts* is never mistaken for one that works.
-- **Extended desktop (`-extend`).** Requests a virtual monitor from the
-  ScreenCast portal (source type `VIRTUAL`) so the receiver becomes a second
-  screen instead of a mirror. Falls back to a real monitor, with a log line,
-  when the portal does not advertise virtual sources.
+- **Extended desktop (`-extend`), with caveats.** Requests a virtual monitor
+  from the ScreenCast portal (source type `VIRTUAL`) so the receiver becomes
+  an extended second screen. On current mutter that creates a 1x1 dummy
+  monitor (the portal has no size option), which cannot accept dragged
+  windows. The working recipe today is a real second output on the primary
+  GPU - a spare monitor or a dummy HDMI/DP dongle - mirrored normally (pick
+  that display in the chooser); the TV then is a genuine extended screen.
+  Kernel `vkms` virtual connectors do not work either: mutter only drives
+  connectors on the primary GPU and ignores other cards. Expect mirror
+  latency (100 ms lead + TV processing) - fine for passive viewing,
+  noticeable for mouse-driven work.
 - **HTTP headers for media.** Providers that gate streams by User-Agent work
   from `doubletake-cast`/`ctl play` directly: `-media-user-agent`,
   `-media-referrer`, repeatable `-media-header`, or
@@ -86,7 +93,7 @@ Development and verification for this fork (upstream's broader list is in
 
 | Role | Device | Notes |
 | --- | --- | --- |
-| Receiver (primary) | LG 55UQ75006LG webOS TV, AirTunes 377.40.x | Screen mirror to 4K60, media playback, credential (PIN) pairing, volume. The receiver that motivated the NTP fallback. `-extend` implemented; live extended-desktop check pending. |
+| Receiver (primary) | LG 55UQ75006LG webOS TV, AirTunes 377.40.x | Screen mirror to 4K60, media playback, credential (PIN) pairing, volume. The receiver that motivated the NTP fallback. `-extend` implemented but portal-VIRTUAL is 1x1-only on current mutter; extended desktop verified via a real second output instead. |
 | Receiver (discovered) | MacBook Pro (Mac14,9) | Seen in mDNS discovery; not cast-verified in this fork. |
 | Receiver (discovered) | Mac (Mac16,12) | Seen in mDNS discovery; not cast-verified in this fork. |
 | Host | Fedora 45, GNOME 51.1 (Wayland), XDG portal 51 / mutter 51 | Screen capture via ScreenCast portal; virtual-monitor source type advertised (`AvailableSourceTypes=7`). |

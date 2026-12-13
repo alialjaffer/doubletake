@@ -318,10 +318,16 @@ Status at 2026-12-13 (all landed on `main` unless noted):
 - **P2 ceiling: DONE for practical purposes.** 4K60 at 100 Mbit/s verified
   with real content (throughput proof, section 2.5). 110-120 Mbit/s crash the
   TV's AirPlay service; exact edge needs a few more attempts on a fresh TV.
-- **P3 virtual monitor: IMPLEMENTED, needs on-machine verification.**
-  `-extend` / `Config.VirtualMonitor` requests portal source type VIRTUAL (4)
-  when `AvailableSourceTypes` advertises it (live value here: 7), else falls
-  back to MONITOR with a log line. Not yet eyed on a real extended desktop.
+- **P3 virtual monitor: IMPLEMENTED but ineffective on current mutter;
+  working recipe documented.** Portal VIRTUAL (type 4) creates a 1x1 dummy
+  monitor (only mode is 1x1@60) - windows cannot be dragged onto it and the
+  capture is one scaled pixel. The portal has no size option. Kernel vkms
+  connectors are likewise unusable: mutter only drives the primary GPU and
+  ignores card0 entirely (verified: connected + modes present, zero mutter
+  reaction). What works: mirror a real second output on the primary GPU
+  (spare monitor or dummy dongle) and pick it in the chooser; that session
+  was verified live (Lenovo HDMI-1 mirrored to the TV). Expect ~100 ms+
+  mirror latency regardless - passive viewing only.
 - **P4 Stremio: DONE except a purpose-built UI button.** Cast-from-URL (1)
   and the loopback endpoint (3) shipped. For (2): Stremio's server.js resolves
   its "MPV" external player on Linux to the Flatpak app id `io.mpv.Mpv`
