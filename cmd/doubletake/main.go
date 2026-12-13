@@ -249,6 +249,8 @@ func main() {
 			TargetHeight:   targetVideo.height,
 			Bitrate:        *bitrate,
 			CaptureBackend: *captureBackend,
+			VirtualMonitor: *extend,
+			HDR:            *hdr,
 			PortMin:        portMin,
 			PortMax:        portMax,
 			HWAccel:        *hwaccel,
