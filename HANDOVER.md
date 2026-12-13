@@ -289,6 +289,52 @@ This is worth knowing for any future GPU work, but it is not a defect in
 
 ## 4. To build, in priority order
 
+Status at 2026-12-13 (all landed on `main` unless noted):
+
+- **P1 GL path: DONE.** Adopted the `gpu-or-cpu-opt` builder (CPU-convert to
+  NV12 first - packed RGB EGLImage import renders black on this NVIDIA driver,
+  planar NV12 does not - then `glvideomixer` sizing-policy letterboxing, BT.709
+  caps pinned, download pinned to SystemMemory). `-capture-backend` flag added
+  on top. Verified by `scripts/verify-capture-frames.sh`: system and GL white /
+  black / letterbox all pass with correct luma. The earlier "GL is broken"
+  conclusion was wrong: only the packed-RGB system-memory upload path fails.
+- **RAW-TS through dt-cast: DONE.** Chunked/no-length upstream tested end to
+  end; upstream read timeout removed so buffering live feeds are not killed.
+- **Native HTTP headers: DONE.** `CaptureConfig.MediaUserAgent/MediaReferrer/
+  MediaHeaders`, plumbed to `ctl play --user-agent/--referrer/--header` and
+  `-media-*` flags, applied via playbin `source-setup` (C hook). Covers direct
+  streams; HLS fragments from hlsdemux's internal fetchers are not covered -
+  dt-cast's proxy remains the answer there.
+- **yt-dlp resolution in dt-cast: DONE.** YouTube/Vimeo/Twitch/etc. page URLs
+  resolve via `yt-dlp -g -f best` (or `--resolve` / `DT_CAST_RESOLVE=1`).
+- **Buffering: characterised.** Media casts bypass the broadcast relay, so
+  source stalls freeze and resume without dying. Screen mirroring detaches
+  after 250 ms of queued frames. TV-side write stalls over 2 s end any stream.
+- **P2 ceiling: DONE for practical purposes.** 4K60 at 100 Mbit/s verified
+  with real content (throughput proof, section 2.5). 110-120 Mbit/s crash the
+  TV's AirPlay service; exact edge needs a few more attempts on a fresh TV.
+- **P3 virtual monitor: IMPLEMENTED, needs on-machine verification.**
+  `-extend` / `Config.VirtualMonitor` requests portal source type VIRTUAL (4)
+  when `AvailableSourceTypes` advertises it (live value here: 7), else falls
+  back to MONITOR with a log line. Not yet eyed on a real extended desktop.
+- **P4 Stremio: DONE except one-click in-app.** Cast-from-URL (1) and the
+  loopback endpoint (3) shipped. (2) external-player-in-Stremio-UI does not
+  exist on Linux: the only upstream hook is a Windows-only `vlc://` deep link
+  in stremio-shell-ng. A one-click button means forking shell-ng (Rust) - not
+  done; clipboard/manual dt-cast is the working route.
+- **P5 HDR: PARTIAL.** Encoder/colorimetry slice landed: `-hdr` (media only)
+  selects NVENC Main10 + P010_10LE + BT.2020/PQ caps, gated off by default.
+  Still missing: SETUP HDR-mode negotiation (receiver `/info` HDRSupportedModes
+  is parsed but unused) and any verification against the TV. Do not enable
+  until the negotiation half exists.
+- **P6 indicator features: DONE.** Volume sliders, cast-from-clipboard, stream
+  details, plus file logging (`~/.local/state/doubletake/systray.log`, menu
+  toggle for verbose). Extension source now vendored in `gnome-extension/`.
+- **P7 fork maintenance: DONE.** `upstream` remote added; all work landed on
+  `main`; stale branches removed; `airpods-status` shell-version fixed to
+  include 51 (loads at next login).
+
+
 ### P1 - Land the GL capture path properly
 
 The GL path works live (see 2.6) and roughly triples CPU headroom. What is

@@ -151,8 +151,10 @@ func main() {
 	noVideo := flag.Bool("no-video", false, "Stream audio only to a receiver with a supported audio endpoint")
 	portRange := flag.String("port-range", "", "Local UDP port range for receiver timing/audio (e.g. \"60000-60010\"); empty = OS ephemeral. Needs at least 3 ports.")
 	timing := flag.String("timing", "auto", "Mirroring clock: auto (PTP when advertised, falling back to NTP) or ntp")
+	hdr := flag.Bool("hdr", false, "Encode media playback (-video-source) as 10-bit HEVC Main10 BT.2020/PQ; ignored for screen capture")
 	mediaUserAgent := flag.String("media-user-agent", "", "User-Agent for HTTP media sources (-video-source)")
 	mediaReferrer := flag.String("media-referrer", "", "Referer for HTTP media sources (-video-source)")
+	extend := flag.Bool("extend", false, "Mirror a fresh virtual monitor (the TV becomes an extended second screen) instead of a real output")
 	mediaHeaders := stringsFlag{}
 	flag.Var(&mediaHeaders, "media-header", "Extra HTTP header \"Name: value\" for HTTP media sources (repeatable)")
 	debug := flag.Bool("debug", false, "Enable verbose debug logging")
@@ -621,6 +623,8 @@ func main() {
 		MediaUserAgent: *mediaUserAgent,
 		MediaReferrer:  *mediaReferrer,
 		MediaHeaders:   mediaHeaders,
+		VirtualMonitor: *extend,
+		HDR:            *hdr,
 		CaptureBackend: *captureBackend,
 		HWAccel:        *hwaccel,
 		VideoCodec:     airplay.VideoCodec(*videoCodec),

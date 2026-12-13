@@ -1,0 +1,95 @@
+.doubletake-panel-icon {
+    transition-duration: 150ms;
+}
+
+.doubletake-panel-icon-active {
+    color: #3584e4;
+}
+
+.doubletake-menu {
+    min-width: 20em;
+}
+
+.doubletake-summary StLabel,
+.doubletake-summary .doubletake-label {
+    font-weight: bold;
+}
+
+.doubletake-error .doubletake-label {
+    color: #ff7800;
+    font-size: 0.9em;
+}
+
+.doubletake-empty .doubletake-label,
+.doubletake-device-subtitle {
+    font-size: 0.85em;
+    opacity: 0.7;
+}
+
+.doubletake-device-title {
+    font-weight: normal;
+}
+
+.doubletake-device-title-active {
+    font-weight: bold;
+    color: #3584e4;
+}
+
+.doubletake-device-labels {
+    spacing: 2px;
+}
+
+.doubletake-credential-hint {
+    font-size: 0.9em;
+    margin-bottom: 6px;
+}
+
+.doubletake-credential-row {
+    spacing: 6px;
+}
+
+.doubletake-credential-submit,
+.doubletake-credential-cancel {
+    border-radius: 6px;
+    padding: 4px 8px;
+    border: 1px solid rgba(255, 255, 255, 0.15);
+}
+
+.doubletake-credential-submit {
+    background-color: rgba(53, 132, 228, 0.9);
+}
+
+.doubletake-credential-submit:hover {
+    background-color: rgba(53, 132, 228, 1);
+}
+
+.doubletake-volume {
+    padding-top: 2px;
+    padding-bottom: 6px;
+}
+
+.doubletake-volume-box {
+    spacing: 4px;
+}
+
+.doubletake-volume-header {
+    spacing: 8px;
+}
+
+.doubletake-volume-icon {
+    icon-size: 12px;
+}
+
+.doubletake-volume-name {
+    font-size: 0.85em;
+    opacity: 0.7;
+}
+
+.doubletake-volume-value {
+    font-size: 0.85em;
+    font-weight: bold;
+}
+
+.doubletake-volume-slider {
+    margin-top: 2px;
+}

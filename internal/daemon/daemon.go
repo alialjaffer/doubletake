@@ -130,6 +130,8 @@ type Config struct {
 	TargetHeight   int
 	Bitrate        int
 	CaptureBackend string // Wayland capture pipeline: "", auto, gl, or system
+	VirtualMonitor bool   // capture a fresh virtual monitor (extended desktop) instead of a real output
+	HDR            bool   // encode media playback as 10-bit Main10 BT.2020/PQ
 	PortMin        int    // inclusive local UDP port bound; zero with PortMax means ephemeral
 	PortMax        int    // inclusive local UDP port bound; zero with PortMin means ephemeral
 	HWAccel        string
@@ -1452,6 +1454,7 @@ func (d *Daemon) connectAndStream(ctx context.Context, entry *activeStream, targ
 		capturePreparation, err = airplay.PrepareCapture(ctx, airplay.CaptureConfig{
 			FPS: d.cfg.FPS, Bitrate: d.cfg.Bitrate, HWAccel: d.cfg.HWAccel,
 			CaptureBackend: d.cfg.CaptureBackend,
+			HDR:            d.cfg.HDR,
 			MediaUserAgent: entry.mediaUserAgent, MediaReferrer: entry.mediaReferrer,
 			MediaHeaders: entry.mediaHeaders,
 			VideoCodec:   d.cfg.VideoCodec, MediaSource: entry.mediaSource,
@@ -1769,6 +1772,7 @@ func (d *Daemon) prepareVideoCapture(ctx context.Context, restoreToken, deviceID
 		HWAccel:        d.cfg.HWAccel,
 		VideoCodec:     codec,
 		ShowCursor:     d.cfg.ShowCursor,
+		VirtualMonitor: d.cfg.VirtualMonitor,
 		RestoreToken:   restoreToken,
 	}
 	if deviceID != "" {
@@ -1979,6 +1983,7 @@ func (d *Daemon) getOrStartCaptureGroup(entry *activeStream, restoreToken, devic
 		MaxWidth:       key.maxWidth,
 		MaxHeight:      key.maxHeight,
 		ShowCursor:     d.cfg.ShowCursor,
+		VirtualMonitor: d.cfg.VirtualMonitor,
 		RestoreToken:   restoreToken,
 	}
 	if deviceID != "" {

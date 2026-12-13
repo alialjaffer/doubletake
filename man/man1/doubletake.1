@@ -113,6 +113,33 @@ advertises it and falls back to NTP if PTP setup yields no clock;
 Samsung) advertise PTP but never supply a clock, then restart their AirPlay
 service, so the automatic fallback can take about 30 seconds there.
 .TP
+.B \-capture-backend \fIMODE\fR
+Wayland capture pipeline: \fBauto\fR (default) prefers the GPU scaling plan
+when the encoder can consume GL memory, \fBgl\fR requires it, \fBsystem\fR
+keeps conversion and scaling on the CPU. A failed GPU pipeline falls back to
+the CPU plan automatically.
+.TP
+.B \-extend
+Request a fresh virtual monitor from the ScreenCast portal instead of
+mirroring an existing output, so the receiver becomes an extended second
+screen. The virtual monitor starts blank; move windows onto it. Falls back
+to a real monitor when the portal does not advertise virtual sources.
+.TP
+.B \-hdr
+Encode media playback (\fB\-video-source\fR) as 10-bit HEVC Main10 with
+BT.2020/PQ colorimetry. Ignored for screen capture, which is SDR. The receiver
+must accept Main10 samples.
+.TP
+.B \-media-user-agent \fIUA\fR
+User-Agent sent on HTTP requests for a media source (for example an IPTV
+provider).
+.TP
+.B \-media-referrer \fIURL\fR
+Referer sent on HTTP requests for a media source.
+.TP
+.B \-media-header \fI\"Name: value\"\fR
+Extra HTTP header for a media source. Repeatable.
+.TP
 .B \-video-source \fISOURCE\fR
 Play video and audio from a local file or a direct HTTP(S) media URL.
 Requires a GStreamer-enabled sender.

@@ -1,0 +1,16 @@
+{
+    "uuid": "doubletake@alialjaffer.com",
+    "name": "doubletake",
+    "description": "AirPlay screen mirroring control for the doubletake daemon: connect, disconnect, set receiver volume, cast media, mute and pair from the top bar.",
+    "version": 2,
+    "shell-version": [
+        "45",
+        "46",
+        "47",
+        "48",
+        "49",
+        "50",
+        "51"
+    ],
+    "url": "https://github.com/omarroth/doubletake"
+}

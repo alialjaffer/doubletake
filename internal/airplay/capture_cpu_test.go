@@ -108,7 +108,7 @@ func previousSystemPipelineArgs(t *testing.T, encoder encoderResult, pattern str
 	}
 	args = appendGstStage(args, gstStage{"videoconvert"})
 	args = appendGstStage(args, gstStage{"video/x-raw,format=" + encoder.rawFormat})
-	for _, stage := range waylandLiveCadenceStages(encoder.rawFormat, captureFrameTestWidth, captureFrameTestHeight, fps) {
+	for _, stage := range waylandLiveCadenceStages(encoder.rawFormat, captureFrameTestWidth, captureFrameTestHeight, fps, encoder.colorimetryCaps()) {
 		args = appendGstStage(args, stage)
 	}
 	args = appendGstStage(args, lowLatencyVideoQueueStage())

@@ -1291,7 +1291,7 @@ func TestWaylandLiveCadenceContinuesAfterSourceStops(t *testing.T) {
 		"!", "identity", "sleep-time=500000",
 		"!", "video/x-raw,format=I420,width=640,height=360,framerate=30/1",
 	}
-	for _, stage := range waylandLiveCadenceStages("I420", 320, 240, 30) {
+	for _, stage := range waylandLiveCadenceStages("I420", 320, 240, 30, captureColorimetry) {
 		args = appendGstStage(args, stage)
 	}
 	// Receiving ten buffers proves that the live stage generated nine more
@@ -1868,5 +1868,66 @@ func TestMediaHTTPHeadersFromConfig(t *testing.T) {
 	empty := mediaHTTPHeadersFromConfig(CaptureConfig{})
 	if empty.UserAgent != "" || empty.extraString() != "" {
 		t.Fatalf("empty config produced headers: %+v", empty)
+	}
+}
+
+func TestScreencastSourceTypes(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		virtual   bool
+		available uint32
+		wantTypes uint32
+		wantAdv   bool
+	}{
+		{"mirror uses MONITOR", false, 7, 1, true},
+		{"extend uses VIRTUAL when advertised", true, 7, 4, true},
+		{"extend only needs the VIRTUAL bit", true, 4, 4, true},
+		{"extend falls back when VIRTUAL absent", true, 3, 1, false},
+		{"extend falls back when nothing advertised", true, 0, 1, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			types, advertised := screencastSourceTypes(test.virtual, test.available)
+			if types != test.wantTypes || advertised != test.wantAdv {
+				t.Fatalf("screencastSourceTypes(%t, %d) = %d, %t; want %d, %t",
+					test.virtual, test.available, types, advertised, test.wantTypes, test.wantAdv)
+			}
+		})
+	}
+}
+
+func TestHEVCEncoderHDRSelection(t *testing.T) {
+	allElements := func(string) bool { return true }
+
+	media := CaptureConfig{HDR: true, MediaSource: "https://example.com/movie.mkv"}
+	result, err := selectGstHEVCEncoder(media, allElements, false, "auto", 20000, 30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.rawFormat != "P010_10LE" || result.colorimetryCaps() != "colorimetry=bt2020,transfer=smpte2084" {
+		t.Fatalf("HDR media selection = format %q colorimetry %q, want P010_10LE BT.2020/PQ",
+			result.rawFormat, result.colorimetryCaps())
+	}
+	if !strings.Contains(strings.Join(result.parts, " "), "profile=main-10") {
+		t.Fatalf("HDR encoder parts missing profile=main-10: %v", result.parts)
+	}
+
+	// Screen capture is SDR even when HDR is requested: the source has no
+	// 10-bit range to preserve.
+	screen, err := selectGstHEVCEncoder(CaptureConfig{HDR: true}, allElements, false, "auto", 12000, 30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if screen.rawFormat != "NV12" || screen.colorimetryCaps() != captureColorimetry {
+		t.Fatalf("screen selection = format %q colorimetry %q, want NV12 BT.709",
+			screen.rawFormat, screen.colorimetryCaps())
+	}
+
+	// Without the flag, media stays SDR.
+	sdr, err := selectGstHEVCEncoder(CaptureConfig{MediaSource: "https://example.com/movie.mkv"}, allElements, false, "auto", 12000, 30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sdr.rawFormat != "NV12" {
+		t.Fatalf("SDR media selection = %q, want NV12", sdr.rawFormat)
 	}
 }

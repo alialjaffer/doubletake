@@ -31,6 +31,12 @@ type CaptureConfig struct {
 	VideoCodec  VideoCodec // empty/h264, auto (resolved before Start), or hevc
 	MediaSource string     // local media path, HTTP(S) URL, or "-" for stdin; empty selects the desktop
 
+	// HDR requests the 10-bit Main10 HEVC encoder with BT.2020/PQ
+	// colorimetry. Media playback only: screen capture is SDR, so this is
+	// ignored there. The receiver must also accept Main10 samples; SETUP
+	// HDR-mode negotiation is not implemented, so this is opt-in.
+	HDR bool
+
 	// MediaUserAgent, MediaReferrer and MediaHeaders (each "Name: value")
 	// are sent on HTTP requests for a media source. Many IPTV providers
 	// reject requests without their expected User-Agent. Headers apply to
@@ -55,6 +61,13 @@ type CaptureConfig struct {
 	X11WindowName string
 
 	ShowCursor bool // show the mouse cursor in the captured video (Wayland and X11)
+
+	// VirtualMonitor requests a fresh virtual monitor from the ScreenCast
+	// portal instead of mirroring an existing output, so the receiver becomes
+	// the extended second screen. The virtual monitor starts blank; windows
+	// are dragged onto it. Falls back to a real monitor (with a log line) when
+	// the portal does not advertise virtual sources.
+	VirtualMonitor bool
 
 	RestoreToken     string
 	SaveRestoreToken func(string) error
@@ -357,7 +370,7 @@ func PrepareCapture(ctx context.Context, cfg CaptureConfig) (*CapturePreparation
 	if err := probeWaylandDisplay(ctx, os.Getenv("WAYLAND_DISPLAY")); err != nil {
 		return nil, err
 	}
-	nodeID, pwFd, portal, restoreToken, err := requestScreencast(ctx, cfg.RestoreToken, cfg.ShowCursor, &preparation.streamSize, func(source SourceInfo) {
+	nodeID, pwFd, portal, restoreToken, err := requestScreencast(ctx, cfg.RestoreToken, cfg.ShowCursor, cfg.VirtualMonitor, &preparation.streamSize, func(source SourceInfo) {
 		preparation.source = source
 		preparation.hasSource = true
 		if cfg.OnSource != nil {
@@ -902,6 +915,7 @@ type encoderResult struct {
 	afterEncoder gstStage // optional caps between the encoder and parser
 	needsVulkan  bool     // encoder needs vulkanupload immediately before it
 	rawFormat    string   // raw format accepted by the encoder
+	colorimetry  string   // caps colorimetry for this encoder (empty = BT.709 SDR)
 	codec        VideoCodec
 	inputMemory  encoderInputMemory
 	name         string
@@ -1042,12 +1056,15 @@ func waylandFramePacingStage() gstStage {
 // colorimetry (SMPTE 170M at every canvas size, 4K included), which both costs
 // an extra matrix change and labels UHD streams with a matrix the receiver is
 // entitled to ignore.
-func waylandLiveCadenceStages(format string, width, height, fps int) []gstStage {
-	caps := fmt.Sprintf("video/x-raw,format=%s,pixel-aspect-ratio=1/1,framerate=%d/1,%s", format, fps, captureColorimetry)
+func waylandLiveCadenceStages(format string, width, height, fps int, colorimetry string) []gstStage {
+	if colorimetry == "" {
+		colorimetry = captureColorimetry
+	}
+	caps := fmt.Sprintf("video/x-raw,format=%s,pixel-aspect-ratio=1/1,framerate=%d/1,%s", format, fps, colorimetry)
 	if width > 1 && height > 1 {
 		caps = fmt.Sprintf(
 			"video/x-raw,format=%s,width=%d,height=%d,pixel-aspect-ratio=1/1,framerate=%d/1,%s",
-			format, width&^1, height&^1, fps, captureColorimetry)
+			format, width&^1, height&^1, fps, colorimetry)
 	}
 	return []gstStage{
 		{"compositor", "force-live=true", "ignore-inactive-pads=true", "background=black"},
@@ -1236,6 +1253,14 @@ func systemMemoryStagingFormat(target string) string {
 // exactly like the receiver expects, at any canvas size.
 const captureColorimetry = "colorimetry=bt709"
 
+// colorimetryCaps returns the caps colorimetry this encoder's frames carry.
+func (e encoderResult) colorimetryCaps() string {
+	if e.colorimetry != "" {
+		return e.colorimetry
+	}
+	return captureColorimetry
+}
+
 // buildSystemWaylandVideoPipeline negotiates system memory immediately after
 // pipewiresrc, before any element which may retain a portal buffer.
 func buildSystemWaylandVideoPipeline(fd int, nodeID uint32, fps int, encoder encoderResult, maxWidth, maxHeight int, timestampedOutput bool) []string {
@@ -1259,19 +1284,19 @@ func buildSystemStagedVideoPipeline(source gstStage, encoder encoderResult, maxW
 	// whose minimum makes videoscale calculate incorrect borders for tall regions.
 	args = appendGstStage(args, gstStage{"video/x-raw(ANY),pixel-aspect-ratio=1/1"})
 	args = appendGstStage(args, gstStage{"videoconvert"})
-	args = appendGstStage(args, gstStage{fmt.Sprintf("video/x-raw,format=%s,%s", systemMemoryStagingFormat(encoder.rawFormat), captureColorimetry)})
+	args = appendGstStage(args, gstStage{fmt.Sprintf("video/x-raw,format=%s,%s", systemMemoryStagingFormat(encoder.rawFormat), encoder.colorimetryCaps())})
 	// pipewiresrc translates SPA_META_VideoTransform into image-orientation
 	// tags. Apply these before fitting the receiver canvas; portal dimensions
 	// are logical coordinates and cannot identify the buffer's orientation.
 	args = appendGstStage(args, gstStage{"videoflip", "video-direction=auto"})
 	args = appendGstStage(args, gstStage{"videoconvert"})
-	args = appendGstStage(args, gstStage{fmt.Sprintf("video/x-raw,format=%s,%s", encoder.rawFormat, captureColorimetry)})
+	args = appendGstStage(args, gstStage{fmt.Sprintf("video/x-raw,format=%s,%s", encoder.rawFormat, encoder.colorimetryCaps())})
 	// videoscale adds the letterbox or pillarbox bars itself, in the encoder's
 	// 4:2:0 layout, and pins square pixels on the receiver canvas.
 	for _, stage := range receiverScaleStages(maxWidth, maxHeight) {
 		args = appendGstStage(args, stage)
 	}
-	for _, stage := range waylandLiveCadenceStages(encoder.rawFormat, maxWidth, maxHeight, fps) {
+	for _, stage := range waylandLiveCadenceStages(encoder.rawFormat, maxWidth, maxHeight, fps, encoder.colorimetryCaps()) {
 		args = appendGstStage(args, stage)
 	}
 	args = appendGstStage(args, lowLatencyVideoQueueStage())
@@ -1341,7 +1366,7 @@ func buildGLWaylandVideoPipeline(fd int, nodeID uint32, fps int, encoder encoder
 	args := append([]string{"--quiet"}, pipeWireVideoSourceStage(fd, nodeID, fps, false)...)
 	args = appendGstStage(args, gstStage{"video/x-raw(ANY),pixel-aspect-ratio=1/1"})
 	args = appendGstStage(args, gstStage{"videoconvert"})
-	args = appendGstStage(args, gstStage{fmt.Sprintf("video/x-raw,format=NV12,%s", captureColorimetry)})
+	args = appendGstStage(args, gstStage{fmt.Sprintf("video/x-raw,format=%s,%s", encoder.rawFormat, encoder.colorimetryCaps())})
 	// pipewiresrc reports SPA_META_VideoTransform as image orientation, which has
 	// to be applied before the frame is fitted to the canvas.
 	args = appendGstStage(args, gstStage{"videoflip", "video-direction=auto"})
@@ -1362,8 +1387,8 @@ func buildGLWaylandVideoPipeline(fd int, nodeID uint32, fps int, encoder encoder
 	args = appendGstStage(args, gstStage{"gldownload"})
 	// Pin system memory explicitly: without it gldownload may hand GL memory
 	// straight to the encoder, whose GL import renders black here.
-	args = appendGstStage(args, gstStage{fmt.Sprintf("video/x-raw(memory:SystemMemory),format=NV12,width=%d,height=%d,%s", canvasWidth, canvasHeight, captureColorimetry)})
-	for _, stage := range waylandLiveCadenceStages(encoder.rawFormat, maxWidth, maxHeight, fps) {
+	args = appendGstStage(args, gstStage{fmt.Sprintf("video/x-raw(memory:SystemMemory),format=%s,width=%d,height=%d,%s", encoder.rawFormat, canvasWidth, canvasHeight, encoder.colorimetryCaps())})
+	for _, stage := range waylandLiveCadenceStages(encoder.rawFormat, maxWidth, maxHeight, fps, encoder.colorimetryCaps()) {
 		args = appendGstStage(args, stage)
 	}
 	args = appendGstStage(args, lowLatencyVideoQueueStage())
@@ -1393,7 +1418,7 @@ func buildVAPostprocPlainRawWaylandVideoPipeline(fd int, nodeID uint32, fps int,
 		args = appendGstStage(args, gstStage{"videoconvert"})
 		args = appendGstStage(args, gstStage{fmt.Sprintf("video/x-raw,format=%s", encoder.rawFormat)})
 	}
-	for _, stage := range waylandLiveCadenceStages(encoder.rawFormat, maxWidth, maxHeight, fps) {
+	for _, stage := range waylandLiveCadenceStages(encoder.rawFormat, maxWidth, maxHeight, fps, encoder.colorimetryCaps()) {
 		args = appendGstStage(args, stage)
 	}
 	args = appendGstStage(args, lowLatencyVideoQueueStage())
@@ -2449,6 +2474,16 @@ func selectGstHEVCEncoder(cfg CaptureConfig, hasElement func(string) bool, annou
 	}
 	candidates := []candidate{
 		{
+			// HDR media: 10-bit Main10 with BT.2020/PQ. Only offered when the
+			// caller asserts HDR content (media playback); the GL plan cannot
+			// render P010, so those sessions use the system-memory plan.
+			method: "nvenc", element: "nvh265enc", label: "NVENC HEVC Main10 HDR encoding (nvh265enc)",
+			result: encoderResult{codec: VideoCodecHEVC, rawFormat: "P010_10LE", colorimetry: "colorimetry=bt2020,transfer=smpte2084", parts: gstStage{
+				"nvh265enc", "profile=main-10", fmt.Sprintf("bitrate=%d", bitrate), fmt.Sprintf("gop-size=%d", keyframeInterval),
+				"rc-mode=cbr", "preset=p3", "tune=ultra-low-latency", "zerolatency=true", "aud=true",
+			}},
+		},
+		{
 			method: "nvenc", element: "nvh265enc", label: "NVENC HEVC Main hardware encoding (nvh265enc)",
 			// NVENC defaults to zero B-frames. On GPUs without HEVC B-frame
 			// support GStreamer omits the bframes property entirely, so even
@@ -2471,6 +2506,10 @@ func selectGstHEVCEncoder(cfg CaptureConfig, hasElement func(string) bool, annou
 	}
 	for _, candidate := range candidates {
 		if hwaccel != "auto" && hwaccel != candidate.method {
+			continue
+		}
+		if candidate.result.colorimetry != "" && !(cfg.HDR && cfg.MediaSource != "") {
+			// The HDR candidate is opt-in and media-only.
 			continue
 		}
 		if hasElement(candidate.element) {
@@ -2714,7 +2753,7 @@ func normalizeContext(ctx context.Context) context.Context {
 // permission and returns a PipeWire node ID, an fd for the portal's PipeWire remote,
 // the retained portal session (which must stay open for capture and retries), and a
 // fresh restore token when the portal grants persistence.
-func requestScreencast(ctx context.Context, restoreToken string, showCursor bool, dimensions *[2]int, onSource func(SourceInfo)) (uint32, *os.File, pipeWirePortalSession, string, error) {
+func requestScreencast(ctx context.Context, restoreToken string, showCursor bool, virtual bool, dimensions *[2]int, onSource func(SourceInfo)) (uint32, *os.File, pipeWirePortalSession, string, error) {
 	ctx = normalizeContext(ctx)
 	conn, err := dbus.ConnectSessionBus()
 	if err != nil {
@@ -2794,15 +2833,29 @@ func requestScreencast(ctx context.Context, restoreToken string, showCursor bool
 	if err != nil {
 		return 0, nil, nil, "", err
 	}
+	sourceTypes := uint32(1) // MONITOR=1, WINDOW=2, VIRTUAL=4
+	if virtual {
+		available := screenCastAvailableSourceTypes(ctx, portalObject)
+		chosen, advertised := screencastSourceTypes(true, available)
+		if !advertised {
+			dbg("[CAPTURE] virtual monitors not advertised by the portal (AvailableSourceTypes=%d); mirroring a real monitor instead", available)
+		} else {
+			dbg("[CAPTURE] requesting a virtual monitor (extended desktop)")
+		}
+		sourceTypes = chosen
+		virtual = advertised
+	}
 	selectOpts := map[string]dbus.Variant{
 		"handle_token": dbus.MakeVariant(selectToken),
-		"types":        dbus.MakeVariant(uint32(1)), // MONITOR=1, WINDOW=2
+		"types":        dbus.MakeVariant(sourceTypes),
 		"multiple":     dbus.MakeVariant(false),
 		"cursor_mode":  dbus.MakeVariant(cursorMode),
 	}
 	if portalVersion >= 4 {
 		selectOpts["persist_mode"] = dbus.MakeVariant(uint32(2))
-		if restoreToken != "" {
+		// A virtual monitor is created fresh per session; a restore token
+		// names a long-gone output, so it is not sent for virtual sources.
+		if restoreToken != "" && !virtual {
 			selectOpts["restore_token"] = dbus.MakeVariant(restoreToken)
 			dbg("[CAPTURE] requesting screencast restore with saved token")
 		}
@@ -3135,6 +3188,37 @@ func newPortalHandleToken() (string, error) {
 		return "", fmt.Errorf("generate portal handle token: %w", err)
 	}
 	return "doubletake_" + hex.EncodeToString(random[:]), nil
+}
+
+// screencastSourceTypes picks the portal source-type bitmask. Virtual
+// monitors are type 4. When the portal does not advertise them an extend
+// request degrades to a real monitor rather than failing the session.
+func screencastSourceTypes(virtual bool, available uint32) (types uint32, advertised bool) {
+	if !virtual {
+		return 1, true // MONITOR
+	}
+	if available&4 != 0 {
+		return 4, true // VIRTUAL
+	}
+	return 1, false
+}
+
+func screenCastAvailableSourceTypes(ctx context.Context, portal dbus.BusObject) uint32 {
+	callCtx, cancel := context.WithTimeout(normalizeContext(ctx), portalMethodTimeout)
+	defer cancel()
+	call := portal.CallWithContext(callCtx, "org.freedesktop.DBus.Properties.Get", 0,
+		portalScreenCastInterface, "AvailableSourceTypes")
+	var variant dbus.Variant
+	if err := call.Store(&variant); err != nil {
+		dbg("[CAPTURE] unable to read AvailableSourceTypes: %v", err)
+		return 0
+	}
+	types, ok := variant.Value().(uint32)
+	if !ok {
+		dbg("[CAPTURE] unexpected AvailableSourceTypes type: %T", variant.Value())
+		return 0
+	}
+	return types
 }
 
 func screenCastPortalVersion(ctx context.Context, portal dbus.BusObject) uint32 {
