@@ -17,6 +17,7 @@ set -u -o pipefail
 PROG=${0##*/}
 DOUBLETAKE_BIN=${DOUBLETAKE_BIN:-doubletake}
 SOCKET_OVERRIDE=
+TARGET_OPTION=
 NOTIFY=1
 DRY_RUN=0
 FORCE_DIRECT=0
@@ -42,6 +43,8 @@ Arguments:
 Options:
   -h, --help        Show this help and exit.
   -n, --dry-run     Print the command that would run, without casting.
+  -t, --target IP   Receiver IP address or hostname (same as the TARGET
+                    argument); useful with --clipboard.
       --clipboard   Read SOURCE from the clipboard even when one is given.
       --direct      Skip the daemon and run doubletake in the foreground.
       --daemon      Require the daemon; fail instead of falling back.
@@ -60,7 +63,8 @@ Environment:
 Examples:
   $PROG https://example.net/movie.mp4
   $PROG ~/Videos/clip.mkv 192.168.8.182
-  $PROG --wait -- TARGET_IP
+  $PROG --clipboard --target 192.168.8.182
+  $PROG --wait https://example.net/movie.mp4 192.168.8.182
 EOF
 }
 
@@ -341,6 +345,14 @@ while (($#)); do
 	--clipboard)
 		USE_CLIPBOARD=1
 		;;
+	-t | --target)
+		(($# >= 2)) || usage_error "--target requires an address"
+		TARGET_OPTION=$2
+		shift
+		;;
+	--target=*)
+		TARGET_OPTION=${1#*=}
+		;;
 	--direct)
 		FORCE_DIRECT=1
 		;;
@@ -393,7 +405,11 @@ fi
 SOCKET=${SOCKET_OVERRIDE:-$(default_socket)}
 
 SOURCE=${POSITIONAL[0]:-}
-TARGET=${POSITIONAL[1]:-}
+POSITIONAL_TARGET=${POSITIONAL[1]:-}
+if [[ -n $TARGET_OPTION && -n $POSITIONAL_TARGET ]]; then
+	usage_error "give the receiver once: as the TARGET argument or with --target"
+fi
+TARGET=${TARGET_OPTION:-$POSITIONAL_TARGET}
 
 if ((USE_CLIPBOARD)); then
 	SOURCE=

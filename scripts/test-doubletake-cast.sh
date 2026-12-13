@@ -276,6 +276,19 @@ expect_arg "$media"
 expect_arg '192.0.2.11'
 if grep -Fxq -- 'devices' "$log"; then fail_test "explicit target still queried devices"; fi
 
+# --target with the clipboard: the only positional is the source (none here).
+reset
+printf 'https://example.net/target-option.mp4\n' >"$STUB_CLIPBOARD"
+run --socket "$sock" --clipboard --target 192.0.2.11
+expect_status 0
+expect_arg 'https://example.net/target-option.mp4'
+expect_arg '192.0.2.11'
+
+reset
+run --socket "$sock" "$media" 192.0.2.11 --target 192.0.2.11
+expect_status 2
+expect_output "give the receiver once"
+
 reset
 DOUBLETAKE_TARGET=192.0.2.11 run --socket "$sock" "$media"
 expect_status 0

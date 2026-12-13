@@ -51,8 +51,9 @@ doubletake-cast [OPTIONS] [SOURCE] [TARGET]
 - `SOURCE`: `http(s)://`, `file://`, or a local file path. With no argument the
   clipboard is read with `wl-paste`, falling back to `xclip`. Only a single
   line is accepted.
-- `TARGET`: receiver address. Defaults to `$DOUBLETAKE_TARGET`, else the first
-  device from `doubletake ctl devices`.
+- `TARGET`: receiver address, or `-t/--target TARGET` (handy with
+  `--clipboard`). Defaults to `$DOUBLETAKE_TARGET`, else the first device from
+  `doubletake ctl devices`.
 
 If the daemon control socket exists and answers
 (`$XDG_RUNTIME_DIR/doubletake.sock`, `/run/user/1000/doubletake.sock` here), the
@@ -77,6 +78,7 @@ doubletake-cast -n URL                      # print the command, cast nothing
 doubletake-cast --daemon URL                # fail instead of falling back
 doubletake-cast --direct URL                # skip the daemon on purpose
 doubletake-cast --socket /path/daemon.sock URL
+doubletake-cast --clipboard --target 192.168.8.182
 doubletake-cast --wait=45 URL                # exit only once status says streaming
 doubletake-cast --no-notify URL
 doubletake-cast --clipboard URL              # ignore URL, use the clipboard
@@ -181,9 +183,9 @@ The workable flow is therefore "copy the stream URL, cast it":
 3. Cast it:
 
    ```sh
-   doubletake-cast                 # clipboard, first discovered receiver
-   doubletake-cast 192.168.8.182    # or name the TV explicitly
-   doubletake-cast --wait=60 192.168.8.182
+   doubletake-cast                              # clipboard, first discovered receiver
+   doubletake-cast --clipboard --target 192.168.8.182
+   doubletake-cast --wait=60 https://example.net/movie.mkv 192.168.8.182
    ```
 
 4. Stop it with `doubletake ctl disconnect` (or
