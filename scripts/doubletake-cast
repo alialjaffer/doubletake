@@ -822,7 +822,8 @@ class Cli:
 
     def clipboard_text(self):
         for cmd in (["wl-paste", "--no-newline"],
-                    ["xclip", "-selection", "clipboard", "-o"]):
+                    ["xclip", "-selection", "clipboard", "-o"],
+                    ["pbpaste"]):
             if not shutil.which(cmd[0]):
                 continue
             try:
