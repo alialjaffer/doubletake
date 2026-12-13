@@ -331,17 +331,14 @@ Status at 2026-12-13 (all landed on `main` unless noted):
   Stremio casts to the TV with no Stremio source changes. Verified:
   discovery symlink + `flatpak run io.mpv.Mpv` reaches dt-cast. Live
   in-Stremio click-through still to be confirmed with the TV awake.
-- **P5 HDR: PREPARED, pending TV verification.** Encoder slice (`-hdr` ->
-  NVENC Main10 + P010_10LE + BT.2020/PQ, media only) plus the capability
-  gate: `ReceiverInfo.SupportsHDRMain10()` parses the advertised
-  `HDRSupportedModes`/`HDRInfo` codec strings (ISO BMFF, profile_idc 2 =
-  Main10) and the Main10 encoder is only selected when the receiver
-  advertises it, otherwise SDR is used. No SETUP descriptor changes were
-  needed to express this - doubletake's type-110 descriptor carries no
-  codec fields, so the receiver reads profile/colour from the bitstream
-  itself - but whether the LG engages HDR from a bare Main10/PQ stream
-  (vs. requiring an explicit mode selection) can only be settled against
-  the TV. Keep `-hdr` off until that check is done.
+- **P5 HDR: DONE (verified on the LG).** `-hdr` selects NVENC Main10 +
+  P010_10LE + BT.2020/PQ for media playback, gated on
+  `ReceiverInfo.SupportsHDRMain10()` (codec strings when present, else
+  non-SDR mode type/name - the LG advertises HDR10/HLG types with no codec
+  strings). No SETUP changes were needed: the type-110 descriptor carries
+  no codec fields, and the receiver reads profile/colour from the
+  bitstream. Live cast of a Jellyfin HDR10 sample showed the TV's HDR
+  icon top-right. Screen capture stays SDR by design.
 - **P6 indicator features: DONE.** Volume sliders, cast-from-clipboard, stream
   details, plus file logging (`~/.local/state/doubletake/systray.log`, menu
   toggle for verbose). Extension source now vendored in `gnome-extension/`.

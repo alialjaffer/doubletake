@@ -1793,7 +1793,15 @@ func (s *MirrorSession) StreamFrames(ctx context.Context, capture *ScreenCapture
 			if packetizer.ready(frame) {
 				timestamp, timeline, ok := s.frameTimeAt(unit.PTS)
 				if !ok {
-					return fmt.Errorf("map %s capture PTS %v to receiver clock", codec, unit.PTS)
+					// Drop the frame instead of ending the stream: at EOS or
+					// after a long buffer the mapping can legitimately fail
+					// for trailing pictures. A dropped keyframe forces a
+					// fresh one so configuration state re-syncs.
+					dbg("[STREAM] dropping frame with unmappable %s PTS %v (keyframe=%t)", codec, unit.PTS, frame.keyframe)
+					if frame.keyframe {
+						_ = capture.RequestKeyFrame()
+					}
+					continue
 				}
 				if frame.keyframe && packetizer.needsConfiguration() {
 					config, width, height, err := packetizer.configuration()
@@ -2938,7 +2946,19 @@ func (s *MirrorSession) frameTimeAtNow(capturedAt, now time.Time) (timestamp, ti
 	}
 	if !capturedAt.IsZero() {
 		age := now.Sub(capturedAt)
-		if age >= -time.Second && age <= 30*time.Second {
+		// With a media clock the timeline mapping is authoritative: it bounds
+		// the result itself, so a legitimately buffered frame (playbin can
+		// run tens of seconds ahead of the send loop) must not be rejected
+		// by the wall-clock age window below.
+		if s.mediaClock != nil {
+			if timestamp, timelineID, ok := s.mediaClock.at(capturedAt, bias); ok {
+				if age > bias-5*time.Millisecond && !s.latePTSReported {
+					dbg("[STREAM] capture PTS is %v old with %v playout lead; forwarding late frame with original timestamp", age, bias)
+					s.latePTSReported = true
+				}
+				return s.monotonicFrameTime(timestamp), timelineID, true
+			}
+		} else if age >= -time.Second && age <= 30*time.Second {
 			// Leave a small delivery margin for diagnostics. A late encoded frame must
 			// still be sent at its original deadline so H.264 reference continuity is
 			// preserved; the receiver decides whether its presentation is too late.
@@ -2948,25 +2968,19 @@ func (s *MirrorSession) frameTimeAtNow(capturedAt, now time.Time) (timestamp, ti
 				}
 				s.latePTSReported = true
 			}
-			if s.mediaClock != nil {
-				if timestamp, timelineID, ok := s.mediaClock.at(capturedAt, bias); ok {
-					return s.monotonicFrameTime(timestamp), timelineID, true
-				}
-			} else if presentation, ok := addDurationToBootTime(capturedAt.Sub(now) + bias); ok {
+			if presentation, ok := addDurationToBootTime(capturedAt.Sub(now) + bias); ok {
 				return s.monotonicFrameTime(compactTimestamp(presentation)), 0, true
 			}
-			if !s.latePTSReported {
+		}
+		if !s.latePTSReported {
+			if age < -time.Second || age > 30*time.Second {
+				dbg("[STREAM] capture PTS has implausible age %v", age)
+			} else {
 				dbg("[STREAM] could not map nonzero capture PTS")
 			}
-			s.latePTSReported = true
-			return 0, 0, false
-		} else {
-			if !s.latePTSReported {
-				dbg("[STREAM] capture PTS has implausible age %v", age)
-			}
-			s.latePTSReported = true
-			return 0, 0, false
 		}
+		s.latePTSReported = true
+		return 0, 0, false
 	}
 	if s.mediaClock != nil {
 		if timestamp, timelineID, ok := s.mediaClock.at(now, bias); ok {
