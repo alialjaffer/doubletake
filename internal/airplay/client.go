@@ -216,12 +216,35 @@ func (i *ReceiverInfo) SupportsHDRMain10() bool {
 	if i == nil {
 		return false
 	}
+	sawCodecStrings := false
 	for _, display := range i.Displays {
-		if displayHDRModeMain10(display.HDRInfo) {
-			return true
-		}
-		for _, mode := range display.HDRSupportedModes {
+		modes := append([]DisplayHDRInfo{display.HDRInfo}, display.HDRSupportedModes...)
+		for _, mode := range modes {
+			if len(mode.CodecStrings) == 0 {
+				continue
+			}
+			sawCodecStrings = true
 			if displayHDRModeMain10(mode) {
+				return true
+			}
+		}
+	}
+	if sawCodecStrings {
+		// Codec strings are authoritative when present: no Main10 entry
+		// anywhere means no Main10 acceptance.
+		return false
+	}
+	// Some receivers (LG webOS) advertise HDR modes by type/name only, with
+	// no codec strings. Any non-SDR mode is treated as Main10-capable: the
+	// receiver reads profile and colour from the bitstream itself.
+	for _, display := range i.Displays {
+		modes := append([]DisplayHDRInfo{display.HDRInfo}, display.HDRSupportedModes...)
+		for _, mode := range modes {
+			if mode.Type != 0 {
+				return true
+			}
+			switch strings.ToUpper(mode.HDRMode) {
+			case "HDR", "HDR10", "HDR10+", "HLG", "DOLBYVISION", "DOLBY VISION":
 				return true
 			}
 		}
@@ -250,8 +273,11 @@ func isMain10CodecString(codecString string) bool {
 // DisplayHDRInfo contains the codec sample entries accepted by one advertised
 // display mode. A codec string begins with its ISO BMFF sample-entry fourcc.
 type DisplayHDRInfo struct {
-	HDRMode      string   `plist:"HDRMode"`
-	CodecStrings []string `plist:"codecStrings"`
+	// Type is the receiver's numeric mode kind (0 = SDR; non-zero values are
+	// HDR variants such as HDR10 or HLG on LG receivers).
+	Type         plistNumber `plist:"type"`
+	HDRMode      string      `plist:"HDRMode"`
+	CodecStrings []string    `plist:"codecStrings"`
 }
 
 // DisplaySize returns the receiver's primary display resolution in pixels, or

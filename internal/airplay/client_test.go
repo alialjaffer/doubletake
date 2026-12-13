@@ -130,6 +130,16 @@ func TestSupportsHDRMain10(t *testing.T) {
 		{"non-HEVC entries ignored", &ReceiverInfo{Displays: []DisplayInfo{{
 			HDRSupportedModes: []DisplayHDRInfo{{HDRMode: "HDR", CodecStrings: []string{"avc1.640028", "hvc1.2.4.L150.B0"}}},
 		}}}, true},
+		{"LG style: HDR10 type without codec strings", &ReceiverInfo{Displays: []DisplayInfo{{
+			HDRInfo:           DisplayHDRInfo{Type: 2, HDRMode: "HDR10"},
+			HDRSupportedModes: []DisplayHDRInfo{{Type: 0, HDRMode: "SDR"}, {Type: 2, HDRMode: "HDR10"}, {Type: 4, HDRMode: "HLG"}},
+		}}}, true},
+		{"SDR-only modes without codec strings", &ReceiverInfo{Displays: []DisplayInfo{{
+			HDRSupportedModes: []DisplayHDRInfo{{Type: 0, HDRMode: "SDR"}},
+		}}}, false},
+		{"codec strings present but Main only overrides HDR10 name", &ReceiverInfo{Displays: []DisplayInfo{{
+			HDRSupportedModes: []DisplayHDRInfo{{Type: 2, HDRMode: "HDR10", CodecStrings: []string{"hvc1.1.6.L93.B0"}}},
+		}}}, false},
 		{"second display can carry it", &ReceiverInfo{Displays: []DisplayInfo{
 			{WidthPixels: 1920},
 			{HDRSupportedModes: []DisplayHDRInfo{{HDRMode: "HLG", CodecStrings: []string{"hvc1.2.4.L120.B0"}}}},
