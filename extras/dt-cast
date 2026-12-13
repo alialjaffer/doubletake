@@ -295,6 +295,12 @@ class ProxyHandler(BaseHTTPRequestHandler):
                     path += "?" + parsed.query
                 conn.request("HEAD" if head_only else "GET", path, headers=headers)
                 resp = conn.getresponse()
+                # The connect timeout must not apply to the body: a live feed
+                # legitimately goes quiet for longer than this while the
+                # upstream buffers, and playbin handles that stall itself.
+                # Killing the socket here would turn buffering into a failure.
+                if conn.sock is not None:
+                    conn.sock.settimeout(None)
             except (OSError, http.client.HTTPException) as exc:
                 log("upstream error:", upstream_url[:100], exc)
                 self.send_error(502)

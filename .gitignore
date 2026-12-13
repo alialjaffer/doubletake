@@ -5,3 +5,5 @@
 /doubletake-ctl
 /doubletake-manpages.tar.gz
 /SHA256SUMS
+__pycache__/
+*.pyc
