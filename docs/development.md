@@ -45,6 +45,30 @@ shared capture and matching picture presentation deadlines across clocks.
 CGO_ENABLED=1 go test -tags fdk_aac ./internal/airplay -run '^TestReceiverHeadless' -v
 ```
 
+## Capture pipeline verification
+
+A capture pipeline that starts, negotiates, and streams proves nothing: NVENC
+fills any CBR target with black without reporting an error. Always verify
+decoded pixels. `scripts/verify-capture-frames.sh` runs the shipped Wayland
+system-memory capture pipeline with `videotestsrc` in place of the portal stream
+(only the `pipewiresrc` stage is substituted), encodes with NVENC, decodes the
+bitstream with `ffmpeg`, and asserts BT.709 TV-range luma: white -> 235, black
+-> 16, letterbox bars -> 16, plus `bt709`/`tv` colorimetry in the bitstream. It
+needs the GStreamer headers (see `~/bin/build-doubletake.sh` or
+`gstreamer1-plugins-base-devel`) and takes about a minute.
+
+```sh
+scripts/verify-capture-frames.sh
+```
+
+`scripts/measure-capture-cpu.sh` reports the CPU cost of the same pipeline at
+3840x2160@30 against the stage order it replaced, using a live 2560x1440 packed
+BGRx synthetic source (what the portal delivers on this desktop).
+
+```sh
+scripts/measure-capture-cpu.sh
+```
+
 For a manual loopback test:
 
 ```sh
