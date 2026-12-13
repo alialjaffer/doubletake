@@ -393,6 +393,8 @@ class Cast:
         self.url = None
         self.started_at = None
         self.muted = False
+        self.entry_id = 0
+        self.broadcast = None  # callable(dict) set by IpcServer
         self.lock = threading.Lock()
         self.stop_requested = threading.Event()
 
@@ -409,6 +411,8 @@ class Cast:
             return None
 
     def play(self, url, headers=None):
+        """Start (or replace) the cast. Returns the new playlist entry id,
+        or 0 when the cast could not be started."""
         with self.lock:
             if headers:
                 self.proxy.headers.update(headers)
@@ -431,17 +435,28 @@ class Cast:
                     ok = json.loads(proc.stdout or "{}").get("ok", True)
                 except ValueError:
                     ok = True
-            if ok:
-                self.url = url
-                self.started_at = time.monotonic()
-                log("casting", mask_url(url))
-                return True
-            log("failed to start cast:", mask_url(url))
-            self.url = None
-            self.started_at = None
-            return False
+            if not ok:
+                log("failed to start cast:", mask_url(url))
+                self.url = None
+                self.started_at = None
+                return 0
+            self.entry_id += 1
+            self.url = url
+            self.started_at = time.monotonic()
+            log("casting", mask_url(url))
+            if self.broadcast:
+                # mpv emits start-file then file-loaded per entry; frontends
+                # (IPTVnator) wait for file-loaded to confirm playback.
+                self.broadcast({"event": "start-file",
+                                "playlist_entry_id": self.entry_id})
+                self.broadcast({"event": "file-loaded",
+                                "playlist_entry_id": self.entry_id})
+            return self.entry_id
 
     def stop(self):
+        if self.url is not None and self.broadcast:
+            self.broadcast({"event": "end-file", "reason": "stop",
+                            "playlist_entry_id": self.entry_id})
         args = ["disconnect"] + ([self.target] if self.target else [])
         self._ctl(*args, timeout=20)
         self.url = None
@@ -478,6 +493,14 @@ def property_value(cast, name):
         return cast.url or ""
     if name == "eof-reached":
         return False
+    if name == "idle-active":
+        return cast.url is None
+    if name == "speed":
+        return 1.0
+    if name == "mpv-version":
+        return VERSION
+    if name == "stream-open-filename":
+        return cast.url
     return None
 
 
@@ -514,7 +537,17 @@ class IpcServer:
         self.thread = threading.Thread(target=self._accept_loop, daemon=True)
 
     def start(self):
+        self.clients = set()
+        self.cast.broadcast = self._broadcast
         self.thread.start()
+
+    def _broadcast(self, message):
+        line = (json.dumps(message) + "\n").encode()
+        for conn in list(self.clients):
+            try:
+                conn.sendall(line)
+            except OSError:
+                self.clients.discard(conn)
 
     def _accept_loop(self):
         while not self.cast.stop_requested.is_set():
@@ -525,22 +558,28 @@ class IpcServer:
             threading.Thread(target=self._serve, args=(conn,), daemon=True).start()
 
     def _serve(self, conn):
+        self.clients.add(conn)
         buf = b""
-        with conn:
-            while not self.cast.stop_requested.is_set():
-                try:
-                    data = conn.recv(65536)
-                except OSError:
-                    return
-                if not data:
-                    return
-                buf += data
-                while b"\n" in buf:
-                    line, buf = buf.split(b"\n", 1)
-                    if line.strip():
-                        reply = self._handle(line)
-                        if reply is not None:
-                            conn.sendall((json.dumps(reply) + "\n").encode())
+        try:
+            with conn:
+                while not self.cast.stop_requested.is_set():
+                    try:
+                        data = conn.recv(65536)
+                    except OSError:
+                        return
+                    if not data:
+                        return
+                    buf += data
+                    while b"\n" in buf:
+                        line, buf = buf.split(b"\n", 1)
+                        if line.strip():
+                            reply = self._handle(line)
+                            if reply is not None:
+                                conn.sendall((json.dumps(reply) + "\n").encode())
+        except OSError:
+            pass
+        finally:
+            self.clients.discard(conn)
 
     def _handle(self, line):
         try:
@@ -554,7 +593,11 @@ class IpcServer:
             return reply
         what = command[0]
         if what == "loadfile" and len(command) >= 2:
-            self.cast.play(command[1], loadfile_options(command[2:]))
+            entry = self.cast.play(command[1], loadfile_options(command[2:]))
+            if entry:
+                reply["data"] = {"playlist_entry_id": entry}
+            else:
+                reply = {"request_id": request_id, "error": "failed to load"}
         elif what in ("stop", "quit", "quit-watch-later"):
             self.cast.stop()
             if what != "stop":
@@ -952,6 +995,9 @@ class Cli:
             arg = argv[i]
             if arg in ("-h", "--help"):
                 print(USAGE.format(prog=PROG))
+                sys.exit(0)
+            elif arg in ("-V", "--version"):
+                print(f"{PROG} (dt-cast) 1.0")
                 sys.exit(0)
             elif arg in ("-n", "--dry-run"):
                 self.dry_run = True
