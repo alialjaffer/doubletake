@@ -56,6 +56,13 @@ capture requirements, and troubleshooting.
   watch pages (YouTube, Vimeo, Twitch, ...) through `yt-dlp` first. Point
   IPTVnator's custom MPV path at it and playback goes to the TV with no
   window and no screen capture.
+- **Stremio external-player trampoline (`extras/stremio-mpv-trampoline/`).**
+  Stremio's streaming server resolves its Linux "MPV" player to Flatpak app
+  id `io.mpv.Mpv` (lowercase v; the real app is `io.mpv.MPV`, so the slot is
+  permanently free) and launches it via `flatpak run`. The 2 KB trampoline
+  app squatting that id forwards to the host's `dt-cast`, so picking MPV in
+  Stremio casts to the TV instead of opening a local window — no Stremio
+  source changes. Build/install: `extras/stremio-mpv-trampoline/build.sh`.
 - **URL casting plumbing.** `scripts/doubletake-cast` (URL/file/clipboard to
   `ctl play`, with a foreground fallback), the loopback cast endpoint
   `cmd/doubletake-cast-server` (`POST /cast`, `GET /health`), a systemd user
@@ -83,12 +90,15 @@ Development and verification for this fork (upstream's broader list is in
 | Receiver (discovered) | MacBook Pro (Mac14,9) | Seen in mDNS discovery; not cast-verified in this fork. |
 | Receiver (discovered) | Mac (Mac16,12) | Seen in mDNS discovery; not cast-verified in this fork. |
 | Host | Fedora 45, GNOME 51.1 (Wayland), XDG portal 51 / mutter 51 | Screen capture via ScreenCast portal; virtual-monitor source type advertised (`AvailableSourceTypes=7`). |
+| Host (secondary) | MacBook Pro (Mac14,9), macOS 15.6 arm64 | Native (`no_gstreamer`) build, discovery, `doubletake-cast`/`dt-cast`, and the full Go test suite verified over SSH. Live cast pending a wake TV; screen capture additionally needs Screen Recording permission. |
 | GPU | NVIDIA RTX 4070 Ti SUPER, driver 620.85.02 | NVENC HEVC/H.264 (`nvh265enc`/`nvh264enc`); aarch64/VA-API paths untested. |
 | Display | Acer XB271HU, 2560x1440 @ 165 Hz | Source for the 4K-upscale and letterbox tests. |
 
-Stremio 1.3.1 (Flatpak, Node/Electron build with bundled libmpv) and IPTVnator
-were used as clients for the casting workflow; doubletake itself was exercised
-only as the sender.
+Stremio 1.3.1 (Flatpak; Rust/GTK shell with bundled libmpv and the Node
+streaming server) and IPTVnator 0.25.0 were installed on the test hosts and
+used as clients for the casting workflow; doubletake itself was exercised
+only as the sender. Note that a Stremio *addon* cannot add a cast action -
+addons only supply stream URLs - which is why the trampoline above exists.
 
 
 ## Install
