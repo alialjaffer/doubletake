@@ -2958,6 +2958,12 @@ func (s *MirrorSession) frameTimeAtNow(capturedAt, now time.Time) (timestamp, ti
 				}
 				return s.monotonicFrameTime(timestamp), timelineID, true
 			}
+			// The capture PTS cannot be mapped (it lags the receiver anchor,
+			// e.g. after a long network buffer): present at the current
+			// receiver time instead of dropping the remainder of the stream.
+			if timestamp, timelineID, ok := s.mediaClock.now(bias); ok {
+				return s.monotonicFrameTime(timestamp), timelineID, true
+			}
 		} else if age >= -time.Second && age <= 30*time.Second {
 			// Leave a small delivery margin for diagnostics. A late encoded frame must
 			// still be sent at its original deadline so H.264 reference continuity is

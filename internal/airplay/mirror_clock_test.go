@@ -57,6 +57,36 @@ func TestFrameTimeAtPreservesLateSourcePTS(t *testing.T) {
 	}
 }
 
+func TestFrameTimeAtClampsUnmappableMediaPTS(t *testing.T) {
+	const timeline = uint64(0x48e15caa8da00008)
+	now := time.Unix(1700000000, 0)
+	clock := &mediaClock{
+		anchorLocal:     now,
+		anchorTimestamp: compactTimestamp(10 * time.Second),
+		timelineID:      timeline,
+	}
+	session := &MirrorSession{mediaClock: clock, timestampBias: 100 * time.Millisecond}
+
+	// 40s before the anchor: the mapped subtraction underflows, so the frame
+	// must clamp to "now + bias" instead of being rejected (which would drop
+	// the rest of a buffered file).
+	got, gotTimeline, mapped := session.frameTimeAtNow(now.Add(-40*time.Second), now)
+	if !mapped {
+		t.Fatal("unmappable media PTS was rejected instead of clamped")
+	}
+	// now() reads the real clock, so only the ordering and timeline are
+	// pinned here (the anchor is in the test's past, hence a large value).
+	if gotTimeline != timeline || got <= compactTimestamp(10*time.Second) {
+		t.Fatalf("clamped timestamp = (0x%016x, 0x%016x), want timeline 0x%016x beyond the anchor", got, gotTimeline, timeline)
+	}
+
+	// Successive clamped frames stay strictly monotonic.
+	again, _, mapped := session.frameTimeAtNow(now.Add(-39*time.Second), now)
+	if !mapped || again <= got {
+		t.Fatalf("second clamped timestamp = 0x%016x (mapped=%t), want > 0x%016x", again, mapped, got)
+	}
+}
+
 func TestFrameTimeAtFallsBackForZeroSourcePTS(t *testing.T) {
 	const timeline = uint64(0x48e15caa8da00008)
 	now := time.Unix(1700000000, 0)
