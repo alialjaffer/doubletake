@@ -11,4 +11,7 @@
 # This app exists only to land that invocation on the host, where dt-cast
 # (doubletake-cast in mpv mode) casts the stream to the TV instead of
 # opening a local player window.
-exec flatpak-spawn --host "$HOME/bin/dt-cast" "$@"
+# Pin the receiver: with no target the daemon picks the first free AirPlay
+# device, which may be another machine on the LAN. Override by setting
+# DOUBLETAKE_TARGET in the Flatpak's environment (or edit the default).
+exec flatpak-spawn --host env DOUBLETAKE_TARGET="${DOUBLETAKE_TARGET:-192.168.8.182}" "$HOME/bin/dt-cast" "$@"
