@@ -307,6 +307,11 @@ Status at 2026-12-13 (all landed on `main` unless noted):
   dt-cast's proxy remains the answer there.
 - **yt-dlp resolution in dt-cast: DONE.** YouTube/Vimeo/Twitch/etc. page URLs
   resolve via `yt-dlp -g -f best` (or `--resolve` / `DT_CAST_RESOLVE=1`).
+- **dt-cast + doubletake-cast merged: DONE.** One Python tool
+  (`scripts/doubletake-cast`): CLI mode preserves the old bash wrapper's
+  contract (options, messages, exit codes; its shell tests pass unchanged),
+  mpv mode (`--mpv`, or invoked as `mpv`/`dt-cast`) keeps the IPC shim,
+  header proxy, HLS rewriting and yt-dlp. `extras/dt-cast` removed.
 - **Buffering: characterised.** Media casts bypass the broadcast relay, so
   source stalls freeze and resume without dying. Screen mirroring detaches
   after 250 ms of queued frames. TV-side write stalls over 2 s end any stream.

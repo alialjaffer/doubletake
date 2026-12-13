@@ -1,44 +1,657 @@
-#!/usr/bin/env bash
-# doubletake-cast - cast a media URL or a local file to an AirPlay receiver.
-#
-# With a running doubletake daemon the cast is handed to it
-# (doubletake ctl play SOURCE TARGET), so the receiver gets the decoded media
-# instead of a screen capture. Without a daemon socket the script falls back to
-# a foreground sender (doubletake -target TARGET -timing ntp -video-source
-# SOURCE), which blocks until playback ends.
-#
-# SOURCE may be an http(s):// URL, a file:// URL, or a local file path. With no
-# SOURCE argument the clipboard is used.
-#
-# Exit status: 0 cast started (or finished, in direct mode), 1 failure, 2 usage.
+#!/usr/bin/env python3
+"""doubletake-cast - cast a URL or file to an AirPlay receiver, or impersonate mpv.
 
-set -u -o pipefail
+Two personalities, one program:
 
-PROG=${0##*/}
-DOUBLETAKE_BIN=${DOUBLETAKE_BIN:-doubletake}
-SOCKET_OVERRIDE=
-TARGET_OPTION=
-NOTIFY=1
-DRY_RUN=0
-FORCE_DIRECT=0
-REQUIRE_DAEMON=0
-WAIT=0
-WAIT_SECONDS=30
-USE_CLIPBOARD=0
-POSITIONAL=()
+* **CLI mode** (default, invoked as ``doubletake-cast``): cast a source to a
+  receiver through the doubletake daemon (`ctl play`), falling back to a
+  foreground sender when no daemon answers. Handles clipboard paste,
+  receiver discovery, `--wait`, dry runs and desktop notifications. This is
+  the tool for Stremio links, browser URLs and scripts.
 
-usage() {
-	cat <<EOF
-Usage: $PROG [OPTIONS] [SOURCE] [TARGET]
+* **mpv mode** (invoked as ``mpv`` or ``dt-cast``, or with ``--mpv``):
+  impersonates mpv for players such as IPTVnator. It parses mpv's arguments,
+  serves its JSON IPC socket (`loadfile`, `quit`, pause), and casts instead
+  of opening a window. Point IPTVnator's custom MPV path at this file (under
+  any of those names).
+
+Both share one engine:
+
+* A loopback proxy injects HTTP headers (User-Agent, Referer, extra headers)
+  - doubletake's playbin path can now send headers natively, but HLS segment
+  requests by hlsdemux's internal fetchers cannot be configured that way, so
+  the proxy rewrites playlists and serves segments itself when headers are
+  in play. It also handles raw chunked MPEG-TS live streams, and body reads
+  have no timeout so a buffering feed is not killed.
+* Watch pages (YouTube, Vimeo, Twitch, ...) are resolved through `yt-dlp`
+  before casting, since a player cannot parse an HTML page.
+* The actual decode/encode is always doubletake's media path: one decode,
+  one encode, no screen capture, no local window.
+
+Environment:
+    DOUBLETAKE_BIN       doubletake binary (default: from PATH)
+    DOUBLETAKE_TARGET    default receiver when none is given
+    DOUBLETAKE_SOCKET    daemon control socket (CLI mode)
+    DT_CAST_RESOLVE=1    resolve every source through yt-dlp
+    DT_CAST_YT_FORMAT    yt-dlp format selector (default: best)
+    DT_CAST_LOG          log file for the mpv shim (default: stderr)
+    DT_CAST_DEBUG=1      verbose proxy logging
+
+Exit codes (CLI mode): 0 cast started/finished, 1 failure, 2 usage error.
+"""
+
+from __future__ import annotations
+
+import base64
+import http.client
+import json
+import os
+import re
+import shutil
+import signal
+import socket
+import stat
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+VERSION = "mpv 0.38.0 (dt-cast shim) Copyright (c) 2000-2024 mpv/MPlayer502 contributors"
+DOUBLETABLE = os.environ.get("DOUBLETAKE_BIN") or shutil.which("doubletake") or "doubletake"
+PROG = os.path.basename(sys.argv[0]) or "doubletake-cast"
+
+_log_lock = threading.Lock()
+
+
+def log(*args):
+    msg = "dt-cast: " + " ".join(str(a) for a in args)
+    with _log_lock:
+        path = os.environ.get("DT_CAST_LOG")
+        if path:
+            try:
+                with open(path, "a", encoding="utf-8") as fh:
+                    fh.write(msg + "\n")
+            except OSError:
+                pass
+        print(msg, file=sys.stderr, flush=True)
+
+
+def mask_url(url):
+    return re.sub(r"[?#].*$", "?…", str(url or ""))
+
+
+# --------------------------------------------------------------------------
+# Doubletake invocation helpers
+
+
+def doubletake_argv(socket_path, args):
+    argv = [DOUBLETABLE, "ctl"]
+    if socket_path:
+        argv += ["-socket", socket_path]
+    argv += [str(a) for a in args]
+    return argv
+
+
+def run_doubletake(argv, timeout=None):
+    try:
+        return subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def ctl_json(socket_path, args, timeout=30):
+    proc = run_doubletake(doubletake_argv(socket_path, args), timeout=timeout)
+    if proc is None or proc.returncode != 0 or not (proc.stdout or "").strip():
+        return None
+    try:
+        return json.loads(proc.stdout)
+    except ValueError:
+        return None
+
+
+# --------------------------------------------------------------------------
+# Page-URL resolution (YouTube & friends)
+
+
+RESOLVE_HOSTS = (
+    "youtube.com", "youtu.be", "music.youtube.com", "youtube-nocookie.com",
+    "vimeo.com", "player.vimeo.com", "twitch.tv", "www.twitch.tv",
+    "dailymotion.com", "dai.ly", "tiktok.com", "instagram.com",
+    "facebook.com", "fb.watch", "x.com", "twitter.com",
+)
+
+
+def needs_resolution(url):
+    if os.environ.get("DT_CAST_RESOLVE") == "1":
+        return True
+    try:
+        host = (urllib.parse.urlparse(url).hostname or "").lower()
+    except ValueError:
+        return False
+    return any(host == h or host.endswith("." + h) for h in RESOLVE_HOSTS)
+
+
+def resolve_with_ytdlp(url):
+    binary = shutil.which("yt-dlp")
+    if not binary:
+        log("yt-dlp not found on PATH; casting the page URL directly (will fail)")
+        return None
+    fmt = os.environ.get("DT_CAST_YT_FORMAT", "best")
+    log("resolving page URL with yt-dlp (format", fmt + ")")
+    try:
+        proc = subprocess.run(
+            [binary, "-g", "-f", fmt, "--no-playlist", url],
+            capture_output=True, text=True, timeout=90)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        log("yt-dlp failed:", exc)
+        return None
+    for line in (proc.stdout or "").splitlines():
+        line = line.strip()
+        if line.startswith(("http://", "https://")):
+            return line
+    if proc.stderr and proc.stderr.strip():
+        log("yt-dlp:", proc.stderr.strip().splitlines()[-1][:200])
+    return None
+
+
+# --------------------------------------------------------------------------
+# Header-injecting loopback proxy.
+#
+# The upstream URL travels in the path (base64), so segment and key requests
+# from a rewritten playlist also pass through here with headers intact.
+
+
+def encode_target(url):
+    return base64.urlsafe_b64encode(url.encode()).decode().rstrip("=")
+
+
+def decode_target(token):
+    token += "=" * (-len(token) % 4)
+    return base64.urlsafe_b64decode(token.encode()).decode()
+
+
+_URI_ATTR = re.compile(r'URI="([^"]+)"')
+
+
+def rewrite_playlist(body, base_url, proxy_base):
+    def local(abs_url):
+        return proxy_base + "/p/" + encode_target(abs_url)
+
+    out = []
+    for line in body.decode("utf-8", "replace").splitlines():
+        stripped = line.strip()
+        if not stripped:
+            out.append(line)
+        elif stripped.startswith("#"):
+            out.append(_URI_ATTR.sub(
+                lambda m: 'URI="%s"' % local(urllib.parse.urljoin(base_url, m.group(1))), line))
+        else:
+            out.append(local(urllib.parse.urljoin(base_url, stripped)))
+    return ("\n".join(out) + "\n").encode()
+
+
+def is_playlist(url, content_type):
+    path = urllib.parse.urlparse(url).path.lower()
+    return path.endswith(".m3u8") or "mpegurl" in (content_type or "").lower()
+
+
+class ProxyHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = "dt-cast-proxy"
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def do_HEAD(self):
+        self._handle(head_only=True)
+
+    def do_GET(self):
+        self._handle(head_only=False)
+
+    def _handle(self, head_only):
+        if not self.path.startswith("/p/"):
+            self.send_error(404)
+            return
+        try:
+            upstream_url = decode_target(self.path[3:].strip("/"))
+        except Exception:
+            self.send_error(400)
+            return
+
+        headers = dict(self.server.cast_headers)
+        for name in ("Range", "If-Range", "If-Modified-Since", "If-Unmodified-Since"):
+            if name in self.headers:
+                headers[name] = self.headers[name]
+
+        redirects = 0
+        while True:
+            parsed = urllib.parse.urlparse(upstream_url)
+            try:
+                if parsed.scheme == "https":
+                    conn = http.client.HTTPSConnection(
+                        parsed.hostname, parsed.port or 443, timeout=60)
+                else:
+                    conn = http.client.HTTPConnection(
+                        parsed.hostname, parsed.port or 80, timeout=60)
+                path = parsed.path or "/"
+                if parsed.query:
+                    path += "?" + parsed.query
+                conn.request("HEAD" if head_only else "GET", path, headers=headers)
+                resp = conn.getresponse()
+                # The connect timeout must not apply to the body: a live feed
+                # legitimately goes quiet while the upstream buffers, and the
+                # player handles that stall itself.
+                if conn.sock is not None:
+                    conn.sock.settimeout(None)
+            except (OSError, http.client.HTTPException) as exc:
+                log("upstream error:", upstream_url[:100], exc)
+                self.send_error(502)
+                return
+
+            if resp.status in (301, 302, 303, 307, 308):
+                location = resp.headers.get("Location")
+                resp.read()
+                conn.close()
+                if location and redirects < 5:
+                    upstream_url = urllib.parse.urljoin(upstream_url, location)
+                    redirects += 1
+                    continue
+                self.send_error(502)
+                return
+            break
+
+        content_type = resp.headers.get("Content-Type", "")
+        if os.environ.get("DT_CAST_DEBUG"):
+            log("proxy %s %s range=%s -> %s len=%s" % (
+                self.command, upstream_url[:110], self.headers.get("Range", "-"),
+                resp.status, resp.headers.get("Content-Length")))
+        if not head_only and is_playlist(upstream_url, content_type):
+            body = resp.read()
+            conn.close()
+            body = rewrite_playlist(body, upstream_url, self.server.proxy_base)
+            self.send_response(resp.status)
+            self.send_header("Content-Type", "application/vnd.apple.mpegurl")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
+        self.send_response(resp.status)
+        for name in ("Content-Type", "Content-Length", "Content-Range",
+                     "Accept-Ranges", "ETag", "Last-Modified"):
+            value = resp.headers.get(name)
+            if value is not None:
+                self.send_header(name, value)
+        length = resp.headers.get("Content-Length")
+        chunked = length is None and not head_only
+        if chunked:
+            self.send_header("Transfer-Encoding", "chunked")
+        self.end_headers()
+        if head_only:
+            conn.close()
+            return
+        try:
+            while True:
+                chunk = resp.read(64 * 1024)
+                if not chunk:
+                    break
+                if chunked:
+                    self.wfile.write(b"%x\r\n%s\r\n" % (len(chunk), chunk))
+                else:
+                    self.wfile.write(chunk)
+            if chunked:
+                self.wfile.write(b"0\r\n\r\n")
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        finally:
+            conn.close()
+
+
+class Proxy:
+    def __init__(self, headers):
+        self.headers = dict(headers)
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), ProxyHandler)
+        self.server.daemon_threads = True
+        self.server.cast_headers = self.headers
+        self.port = self.server.server_address[1]
+        self.base = "http://127.0.0.1:%d" % self.port
+        self.server.proxy_base = self.base
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def local_url(self, upstream):
+        return self.base + "/p/" + encode_target(upstream)
+
+    def stop(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+# --------------------------------------------------------------------------
+# mpv-mode cast engine
+
+
+class Cast:
+    """One cast at a time, driven by mpv IPC (mpv mode only)."""
+
+    def __init__(self, headers, force_resolve=False):
+        self.proxy = Proxy(headers)
+        self.force_resolve = force_resolve
+        self.target = os.environ.get("DOUBLETAKE_TARGET", "")
+        self.url = None
+        self.started_at = None
+        self.muted = False
+        self.lock = threading.Lock()
+        self.stop_requested = threading.Event()
+
+    def _ctl(self, *args, timeout=60):
+        return run_doubletake(doubletake_argv(None, args), timeout=timeout)
+
+    def play(self, url, headers=None):
+        with self.lock:
+            if headers:
+                self.proxy.headers.update(headers)
+            if self.force_resolve or needs_resolution(url):
+                resolved = resolve_with_ytdlp(url)
+                if resolved:
+                    url = resolved
+            self.stop()
+            local = self.proxy.local_url(url)
+            args = ["play", local] + ([self.target] if self.target else [])
+            proc = self._ctl(*args)
+            ok = False
+            if proc is not None and proc.returncode == 0:
+                try:
+                    ok = json.loads(proc.stdout or "{}").get("ok", True)
+                except ValueError:
+                    ok = True
+            if ok:
+                self.url = url
+                self.started_at = time.monotonic()
+                log("casting", mask_url(url))
+                return True
+            log("failed to start cast:", mask_url(url))
+            self.url = None
+            self.started_at = None
+            return False
+
+    def stop(self):
+        args = ["disconnect"] + ([self.target] if self.target else [])
+        self._ctl(*args, timeout=20)
+        self.url = None
+        self.started_at = None
+
+    def set_muted(self, muted):
+        self.muted = muted
+        args = ["mute" if muted else "unmute"] + ([self.target] if self.target else [])
+        self._ctl(*args, timeout=20)
+
+    def elapsed(self):
+        if self.started_at is None:
+            return 0.0
+        return max(0.0, time.monotonic() - self.started_at)
+
+    def shutdown(self):
+        self.stop_requested.set()
+        self.stop()
+        self.proxy.stop()
+
+
+def property_value(cast, name):
+    if name in ("time-pos", "playback-time", "duration"):
+        return cast.elapsed()
+    if name == "path":
+        return cast.url
+    if name == "pause":
+        return cast.muted
+    if name == "volume":
+        return 0 if cast.muted else 100
+    if name == "mute":
+        return cast.muted
+    if name == "media-title":
+        return cast.url or ""
+    if name == "eof-reached":
+        return False
+    return None
+
+
+def loadfile_options(args):
+    headers = {}
+    if args and isinstance(args[-1], list):
+        for item in args[-1]:
+            if not isinstance(item, str) or "=" not in item:
+                continue
+            key, _, value = item.partition("=")
+            if key == "http-header-fields":
+                for pair in value.split(","):
+                    if ":" in pair:
+                        name, _, val = pair.partition(":")
+                        headers[name.strip()] = val.strip()
+            elif key == "user-agent":
+                headers["User-Agent"] = value
+            elif key == "referrer":
+                headers["Referer"] = value
+    return headers
+
+
+class IpcServer:
+    def __init__(self, path, cast):
+        self.path = path
+        self.cast = cast
+        self.server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+        self.server.bind(path)
+        self.server.listen(8)
+        self.thread = threading.Thread(target=self._accept_loop, daemon=True)
+
+    def start(self):
+        self.thread.start()
+
+    def _accept_loop(self):
+        while not self.cast.stop_requested.is_set():
+            try:
+                conn, _ = self.server.accept()
+            except OSError:
+                return
+            threading.Thread(target=self._serve, args=(conn,), daemon=True).start()
+
+    def _serve(self, conn):
+        buf = b""
+        with conn:
+            while not self.cast.stop_requested.is_set():
+                try:
+                    data = conn.recv(65536)
+                except OSError:
+                    return
+                if not data:
+                    return
+                buf += data
+                while b"\n" in buf:
+                    line, buf = buf.split(b"\n", 1)
+                    if line.strip():
+                        reply = self._handle(line)
+                        if reply is not None:
+                            conn.sendall((json.dumps(reply) + "\n").encode())
+
+    def _handle(self, line):
+        try:
+            request = json.loads(line)
+        except ValueError:
+            return None
+        command = request.get("command") or []
+        request_id = request.get("request_id")
+        reply = {"request_id": request_id, "error": "success"}
+        if not command:
+            return reply
+        what = command[0]
+        if what == "loadfile" and len(command) >= 2:
+            self.cast.play(command[1], loadfile_options(command[2:]))
+        elif what in ("stop", "quit", "quit-watch-later"):
+            self.cast.stop()
+            if what != "stop":
+                threading.Thread(target=self._delayed_exit, daemon=True).start()
+        elif what == "set_property" and len(command) >= 3:
+            if command[1] in ("pause", "mute"):
+                self.cast.set_muted(bool(command[2]))
+        elif what == "cycle" and len(command) >= 2 and command[1] == "pause":
+            self.cast.set_muted(not self.cast.muted)
+        elif what == "get_property" and len(command) >= 2:
+            value = property_value(self.cast, command[1])
+            if value is None:
+                reply = {"request_id": request_id, "error": "property unavailable"}
+            else:
+                reply["data"] = value
+        return reply
+
+    def _delayed_exit(self):
+        time.sleep(0.2)
+        self.cast.stop_requested.set()
+
+
+def watch_for_end(cast):
+    seen_active = False
+    while not cast.stop_requested.is_set():
+        time.sleep(3)
+        if cast.url is None:
+            seen_active = False
+            continue
+        resp = ctl_json(None, ["status"], timeout=15)
+        state = (resp or {}).get("state")
+        if state in ("streaming", "connecting", "pin_required"):
+            seen_active = True
+        elif seen_active and state == "idle":
+            log("cast ended")
+            cast.stop_requested.set()
+            return
+
+
+MPV_VALUE_OPTS = {
+    "--user-agent", "--referrer", "--origin", "--http-header-fields",
+    "--force-media-title", "--start", "--input-ipc-server", "--title",
+    "--audio-device", "--sub-file",
+}
+
+
+def parse_mpv_args(argv):
+    opts = {"headers": {}, "ipc": None, "title": "", "start": None, "resolve": False}
+    url = None
+    i = 0
+    positional_only = False
+    while i < len(argv):
+        arg = argv[i]
+        if positional_only:
+            url = arg
+            break
+        if arg == "--":
+            positional_only = True
+            i += 1
+            continue
+        if arg == "--resolve":
+            opts["resolve"] = True
+            i += 1
+            continue
+        if arg in ("--version", "-V"):
+            print(VERSION)
+            sys.exit(0)
+        if arg.startswith("--") and "=" in arg:
+            key, value = arg.split("=", 1)
+        elif arg.startswith("--"):
+            key, value = arg, None
+            if arg in MPV_VALUE_OPTS and i + 1 < len(argv):
+                value = argv[i + 1]
+                i += 1
+        else:
+            url = arg
+            i += 1
+            continue
+        if value is not None:
+            if key == "--user-agent":
+                opts["headers"]["User-Agent"] = value
+            elif key == "--referrer":
+                opts["headers"]["Referer"] = value
+            elif key == "--origin":
+                opts["headers"]["Origin"] = value
+            elif key == "--http-header-fields":
+                for pair in value.split(","):
+                    pair = pair.strip()
+                    if ":" in pair:
+                        name, _, val = pair.partition(":")
+                        opts["headers"][name.strip()] = val.strip()
+            elif key == "--input-ipc-server":
+                opts["ipc"] = value
+            elif key == "--force-media-title":
+                opts["title"] = value
+            elif key == "--start":
+                opts["start"] = value
+        i += 1
+    return opts, url
+
+
+def real_mpv():
+    own_dir = os.path.dirname(os.path.abspath(__file__))
+    for entry in os.environ.get("PATH", "").split(os.pathsep):
+        if os.path.abspath(entry or ".") == own_dir:
+            continue
+        candidate = os.path.join(entry, "mpv")
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return None
+
+
+def mpv_main(argv):
+    if os.environ.get("DT_CAST_PASSTHROUGH") == "1":
+        binary = real_mpv()
+        if not binary:
+            print("dt-cast: no real mpv found on PATH", file=sys.stderr)
+            return 1
+        os.execv(binary, [binary, *argv])
+
+    opts, url = parse_mpv_args(argv)
+    cast = Cast(opts["headers"], force_resolve=opts["resolve"])
+
+    def on_signal(_signum, _frame):
+        cast.stop_requested.set()
+
+    signal.signal(signal.SIGTERM, on_signal)
+    signal.signal(signal.SIGINT, on_signal)
+
+    if opts["ipc"]:
+        try:
+            IpcServer(opts["ipc"], cast).start()
+            log("mpv IPC listening on", opts["ipc"])
+        except OSError as exc:
+            log("could not bind IPC socket:", exc)
+
+    if url and not cast.play(url):
+        cast.shutdown()
+        return 1
+
+    threading.Thread(target=watch_for_end, args=(cast,), daemon=True).start()
+    while not cast.stop_requested.is_set():
+        time.sleep(0.25)
+    cast.shutdown()
+    return 0
+
+
+# --------------------------------------------------------------------------
+# CLI mode (the doubletake-cast wrapper contract)
+
+
+USAGE = """Usage: {prog} [OPTIONS] [SOURCE] [TARGET]
 
 Cast a media URL or local file to an AirPlay receiver through doubletake.
 
 Arguments:
   SOURCE            http(s):// URL, file:// URL, or a local file path.
                     Default: the clipboard contents (one line).
-  TARGET            Receiver IP address or hostname.
-                    Default: \$DOUBLETAKE_TARGET, else the first device that
-                    'doubletake ctl devices' reports.
+  TARGET            Receiver IP address or hostname (default:
+                    $DOUBLETAKE_TARGET, else the first device that
+                    'doubletake ctl devices' reports).
 
 Options:
   -h, --help        Show this help and exit.
@@ -48,10 +661,16 @@ Options:
       --clipboard   Read SOURCE from the clipboard even when one is given.
       --direct      Skip the daemon and run doubletake in the foreground.
       --daemon      Require the daemon; fail instead of falling back.
-      --socket PATH Daemon control socket (default: \$DOUBLETAKE_SOCKET, else
-                    \$XDG_RUNTIME_DIR/doubletake.sock).
+      --socket PATH Daemon control socket (default: $DOUBLETAKE_SOCKET, else
+                    $XDG_RUNTIME_DIR/doubletake.sock).
   -w, --wait[=SECS] Wait up to SECS (default 30) for the daemon to report the
                     session as streaming before exiting.
+      --user-agent=UA  User-Agent for HTTP sources (goes through the
+                    header-injecting proxy; needed for HLS/private feeds).
+      --referrer=URL   Referer for HTTP sources.
+      --header="Name: value"  Extra HTTP header for HTTP sources (repeatable).
+      --resolve     Resolve page URLs (YouTube etc.) through yt-dlp first.
+      --mpv         Behave as the mpv shim (for IPTVnator-style players).
       --no-notify   Do not send desktop notifications.
       --            Treat every remaining argument as positional.
 
@@ -59,432 +678,440 @@ Environment:
   DOUBLETAKE_TARGET   Default receiver.
   DOUBLETAKE_SOCKET   Daemon control socket override.
   DOUBLETAKE_BIN      doubletake binary to run (default: doubletake).
+  DT_CAST_RESOLVE=1   Resolve every source through yt-dlp.
+  DT_CAST_YT_FORMAT   yt-dlp format selector (default: best).
 
 Examples:
-  $PROG https://example.net/movie.mp4
-  $PROG ~/Videos/clip.mkv 192.168.8.182
-  $PROG --clipboard --target 192.168.8.182
-  $PROG --wait https://example.net/movie.mp4 192.168.8.182
-EOF
-}
+  {prog} https://example.net/movie.mp4
+  {prog} ~/Videos/clip.mkv 192.168.8.182
+  {prog} --clipboard --target 192.168.8.182
+  {prog} --wait https://example.net/movie.mp4 192.168.8.182
+"""
 
-usage_error() {
-	printf '%s: %s\n' "$PROG" "$1" >&2
-	printf "Try '%s --help'.\n" "$PROG" >&2
-	exit 2
-}
 
-# notify TITLE [BODY] - best effort desktop notification.
-notify() {
-	((NOTIFY)) || return 0
-	command -v notify-send >/dev/null 2>&1 || return 0
-	notify-send --app-name doubletake --icon video-display -- "$1" "${2:-}" >/dev/null 2>&1 || true
-}
+class Cli:
+    """State and helpers for the CLI contract (exit codes 0/1/2)."""
 
-# fail MESSAGE [DETAIL] - report a failure on stderr plus a notification.
-fail() {
-	local message=$1 detail=${2:-}
-	notify "Cast failed" "$message"
-	printf '%s: %s\n' "$PROG" "$message" >&2
-	if [[ -n $detail ]]; then
-		printf '%s\n' "$detail" >&2
-	fi
-	exit 1
-}
+    def __init__(self):
+        self.dry_run = False
+        self.use_clipboard = False
+        self.force_direct = False
+        self.require_daemon = False
+        self.notify_enabled = True
+        self.wait = False
+        self.wait_seconds = 30
+        self.socket_override = ""
+        self.socket = ""
+        self.user_agent = ""
+        self.referrer = ""
+        self.extra_headers = []
+        self.force_resolve = False
 
-# with_timeout SECONDS COMMAND... - run a command with a deadline when possible.
-with_timeout() {
-	local seconds=$1
-	shift
-	if command -v timeout >/dev/null 2>&1; then
-		timeout "$seconds" "$@"
-	else
-		"$@"
-	fi
-}
+    # -- output -----------------------------------------------------------
 
-default_socket() {
-	if [[ -n ${DOUBLETAKE_SOCKET:-} ]]; then
-		printf '%s' "$DOUBLETAKE_SOCKET"
-	elif [[ -n ${XDG_RUNTIME_DIR:-} ]]; then
-		printf '%s/doubletake.sock' "$XDG_RUNTIME_DIR"
-	else
-		printf '/run/user/%s/doubletake.sock' "$(id -u)"
-	fi
-}
+    def notify(self, title, body=""):
+        if not self.notify_enabled:
+            return
+        if not shutil.which("notify-send"):
+            return
+        try:
+            subprocess.run(
+                ["notify-send", "--app-name", "doubletake", "--icon",
+                 "video-display", "--", title, body],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        except OSError:
+            pass
 
-# clipboard_text - print the clipboard as text, or nothing.
-clipboard_text() {
-	local text=
-	if command -v wl-paste >/dev/null 2>&1; then
-		text=$(with_timeout 5 wl-paste --no-newline 2>/dev/null) || text=
-	fi
-	if [[ -z $text ]] && command -v xclip >/dev/null 2>&1; then
-		text=$(with_timeout 5 xclip -selection clipboard -o 2>/dev/null) || text=
-	fi
-	printf '%s' "$text"
-}
+    def fail(self, message, detail=""):
+        self.notify("Cast failed", message)
+        print(f"{PROG}: {message}", file=sys.stderr)
+        if detail:
+            print(detail, file=sys.stderr, end="" if detail.endswith("\n") else "\n")
+        sys.exit(1)
 
-# trim TEXT - strip leading and trailing whitespace.
-trim() {
-	local text=$1
-	text=${text#"${text%%[![:space:]]*}"}
-	text=${text%"${text##*[![:space:]]}"}
-	printf '%s' "$text"
-}
+    def usage_error(self, message):
+        print(f"{PROG}: {message}", file=sys.stderr)
+        print(f"Try '{PROG} --help'.", file=sys.stderr)
+        sys.exit(2)
 
-# resolve_path PATH - print the absolute physical path; fails if it is missing.
-resolve_path() {
-	local path=$1 result
-	if command -v realpath >/dev/null 2>&1; then
-		result=$(realpath -e -- "$path" 2>/dev/null) && {
-			printf '%s' "$result"
-			return 0
-		}
-	fi
-	if [[ -d $path ]]; then
-		(cd -- "$path" 2>/dev/null && pwd -P)
-		return
-	fi
-	[[ -e $path ]] || return 1
-	local dir base
-	dir=$(dirname -- "$path")
-	base=$(basename -- "$path")
-	result=$(cd -- "$dir" 2>/dev/null && printf '%s/%s' "$(pwd -P)" "$base") || return 1
-	printf '%s' "$result"
-}
+    # -- daemon plumbing --------------------------------------------------
 
-# normalize_source SOURCE - validate and print the source to hand to doubletake.
-normalize_source() {
-	local source=$1 scheme rest path
-	if [[ -z $source ]]; then
-		fail "no media source given; pass a URL or file, or copy one to the clipboard"
-	fi
-	if ((${#source} > 8192)); then
-		fail "media source is too long (over 8192 characters)"
-	fi
-	if [[ $source == *[[:cntrl:]]* ]]; then
-		fail "media source contains a control character (newline or similar)"
-	fi
-	if [[ $source != *://* ]]; then
-		if [[ $source =~ ^[A-Za-z][A-Za-z0-9+.-]*: ]]; then
-			fail "unsupported URL scheme '${source%%:*}' (use http, https, or file)"
-		fi
-		path=$(resolve_path "$source") || fail "no such file: $source"
-		if [[ -z $path || ! -f $path ]]; then
-			fail "not a regular file: $source"
-		fi
-		if [[ ! -r $path ]]; then
-			fail "file is not readable: $source"
-		fi
-		printf '%s' "$path"
-		return 0
-	fi
+    def ctl_argv(self, args):
+        return doubletake_argv(self.socket, args)
 
-	scheme=${source%%://*}
-	scheme=${scheme,,}
-	rest=${source#*://}
-	case $scheme in
-	http | https)
-		# Require a host and no raw whitespace; the receiver fetches the URL.
-		if [[ ! $rest =~ ^[^/?#[:space:]]+ ]]; then
-			fail "invalid URL (no host): $source"
-		fi
-		if [[ $source == *[[:space:]]* ]]; then
-			fail "URL contains whitespace; percent-encode it first: $source"
-		fi
-		printf '%s://%s' "$scheme" "$rest"
-		;;
-	file)
-		if [[ ${rest,,} == localhost/* ]]; then
-			rest=${rest#*/}
-		fi
-		if [[ $rest != /* ]]; then
-			fail "file URL must be an absolute path, e.g. file:///home/me/clip.mkv"
-		fi
-		if [[ $rest == *\?* || $rest == *\#* ]]; then
-			fail "file URL must not carry a query or fragment: $source"
-		fi
-		printf 'file://%s' "$rest"
-		;;
-	*)
-		fail "unsupported URL scheme '$scheme' (use http, https, or file)"
-		;;
-	esac
-}
+    def ctl(self, *args, timeout=30):
+        return run_doubletake(self.ctl_argv(args), timeout=timeout)
 
-# validate_target TARGET - print the target, or fail on anything that is not a
-# plain host name or IP address. This keeps the value away from option parsing
-# and from the shell.
-validate_target() {
-	local target=$1
-	if [[ -z $target ]]; then
-		return 1
-	fi
-	if ((${#target} > 253)); then
-		fail "receiver address is too long: ${target:0:40}..."
-	fi
-	if [[ $target == -* ]]; then
-		fail "invalid receiver address: $target"
-	fi
-	if [[ ! $target =~ ^[A-Za-z0-9._:%-]+$ ]]; then
-		fail "invalid receiver address '$target': expected an IP address or host name"
-	fi
-	printf '%s' "$target"
-}
+    def ctl_json(self, *args, timeout=30):
+        proc = self.ctl(*args, timeout=timeout)
+        if proc is None or proc.returncode != 0 or not (proc.stdout or "").strip():
+            return None
+        try:
+            return json.loads(proc.stdout)
+        except ValueError:
+            return None
 
-daemon_socket_ready() {
-	[[ -n $SOCKET && -S $SOCKET ]]
-}
+    def default_socket(self):
+        if os.environ.get("DOUBLETAKE_SOCKET"):
+            return os.environ["DOUBLETAKE_SOCKET"]
+        runtime = os.environ.get("XDG_RUNTIME_DIR")
+        if runtime:
+            return os.path.join(runtime, "doubletake.sock")
+        return f"/run/user/{os.getuid()}/doubletake.sock"
 
-daemon_responds() {
-	daemon_socket_ready || return 1
-	"$DOUBLETAKE_BIN" ctl -socket "$SOCKET" status >/dev/null 2>&1
-}
+    def daemon_responds(self):
+        try:
+            mode = os.stat(self.socket).st_mode
+        except OSError:
+            return False
+        if not stat.S_ISSOCK(mode):
+            return False
+        proc = self.ctl("status", timeout=15)
+        return proc is not None and proc.returncode == 0
 
-ctl() {
-	"$DOUBLETAKE_BIN" ctl -socket "$SOCKET" "$@"
-}
+    def first_device(self):
+        proc = self.ctl("devices")
+        if proc is None or proc.returncode != 0:
+            detail = ((proc.stderr or "") + (proc.stdout or "")).strip() if proc else ""
+            self.fail("cannot list receivers: doubletake ctl devices failed", detail)
+        try:
+            devices = json.loads(proc.stdout or "{}").get("devices") or []
+        except ValueError:
+            devices = []
+        ip = devices[0].get("ip") if devices else ""
+        if not ip:
+            self.fail("no AirPlay receivers found; pass TARGET or set DOUBLETAKE_TARGET")
+        return ip
 
-# first_device - print the first receiver IP the daemon knows about.
-first_device() {
-	local json ip
-	if ! json=$(ctl devices 2>&1); then
-		fail "cannot list receivers: doubletake ctl devices failed" "$json"
-	fi
-	if command -v jq >/dev/null 2>&1; then
-		ip=$(printf '%s' "$json" | jq -r '(.devices // [])[0].ip // empty' 2>/dev/null)
-	else
-		ip=$(printf '%s\n' "$json" |
-			grep -o '"ip"[[:space:]]*:[[:space:]]*"[^"]*"' |
-			head -n 1 |
-			sed -e 's/.*"\([^"]*\)"$/\1/')
-	fi
-	if [[ -z $ip ]]; then
-		fail "no AirPlay receivers found; pass TARGET or set DOUBLETAKE_TARGET"
-	fi
-	printf '%s' "$ip"
-}
+    def stream_state(self, target):
+        resp = self.ctl_json("status", timeout=15)
+        if not resp:
+            return ""
+        for stream in resp.get("streams") or []:
+            if target in (stream.get("device_ip"), stream.get("device")):
+                return stream.get("state") or ""
+        return ""
 
-# stream_state TARGET - print the daemon's state for one receiver, if any.
-stream_state() {
-	local target=$1 json
-	json=$(ctl status 2>/dev/null) || return 1
-	if command -v jq >/dev/null 2>&1; then
-		printf '%s' "$json" |
-			jq -r --arg t "$target" \
-				'(.streams // [])[] | select((.device_ip // .device) == $t) | .state' 2>/dev/null |
-			head -n 1
-	elif command -v python3 >/dev/null 2>&1; then
-		printf '%s' "$json" | python3 -c '
-import json, sys
-try:
-    data = json.load(sys.stdin)
-except Exception:
-    sys.exit(0)
-target = sys.argv[1]
-for stream in data.get("streams") or []:
-    if target in (stream.get("device_ip"), stream.get("device")):
-        print(stream.get("state") or "")
-        break
-' "$target"
-	else
-		return 1
-	fi
-}
+    def wait_for_streaming(self, target):
+        deadline = time.monotonic() + self.wait_seconds
+        while time.monotonic() < deadline:
+            if self.stream_state(target) == "streaming":
+                return True
+            time.sleep(1)
+        return False
 
-wait_for_streaming() {
-	local target=$1 deadline=$((SECONDS + WAIT_SECONDS)) state=
-	while ((SECONDS < deadline)); do
-		state=$(stream_state "$target") || state=
-		if [[ $state == streaming ]]; then
-			return 0
-		fi
-		sleep 1
-	done
-	return 1
-}
+    # -- source handling ----------------------------------------------------
 
-describe_source() {
-	local source=$1 path
-	case $source in
-	file://*)
-		path=${source#file://}
-		if [[ ${path,,} == localhost/* ]]; then
-			path=${path#*/}
-		fi
-		printf '%s' "$(basename -- "$path")"
-		;;
-	*://*)
-		local rest=${source#*://}
-		printf '%s' "${rest%%[/?#]*}"
-		;;
-	*)
-		printf '%s' "$(basename -- "$source")"
-		;;
-	esac
-}
+    def clipboard_text(self):
+        for cmd in (["wl-paste", "--no-newline"],
+                    ["xclip", "-selection", "clipboard", "-o"]):
+            if not shutil.which(cmd[0]):
+                continue
+            try:
+                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
+            except (OSError, subprocess.TimeoutExpired):
+                continue
+            if (proc.stdout or "").strip():
+                return proc.stdout
+        return ""
 
-print_command() {
-	printf '%s: would run:' "$PROG"
-	printf ' %q' "$@"
-	printf '\n'
-}
+    @staticmethod
+    def trim(text):
+        return (text or "").strip()
 
-# --- argument parsing -------------------------------------------------------
+    def normalize_source(self, source):
+        if not source:
+            self.fail("no media source given; pass a URL or file, or copy one to the clipboard")
+        if len(source) > 8192:
+            self.fail("media source is too long (over 8192 characters)")
+        if any(ord(c) < 32 or ord(c) == 127 for c in source):
+            self.fail("media source contains a control character (newline or similar)")
+        if "://" not in source:
+            if re.match(r"^[A-Za-z][A-Za-z0-9+.-]*:", source):
+                self.fail(f"unsupported URL scheme '{source.split(':', 1)[0]}' (use http, https, or file)")
+            path = os.path.realpath(source)
+            if not os.path.lexists(path):
+                self.fail(f"no such file: {source}")
+            if not os.path.isfile(path):
+                self.fail(f"not a regular file: {source}")
+            if not os.access(path, os.R_OK):
+                self.fail(f"file is not readable: {source}")
+            return path
+        scheme, rest = source.split("://", 1)
+        scheme = scheme.lower()
+        if scheme in ("http", "https"):
+            if not re.match(r"^[^/?#\s]+", rest):
+                self.fail(f"invalid URL (no host): {source}")
+            if re.search(r"\s", source):
+                self.fail(f"URL contains whitespace; percent-encode it first: {source}")
+            return f"{scheme}://{rest}"
+        if scheme == "file":
+            if rest.lower().startswith("localhost/"):
+                rest = rest[len("localhost"):]
+            if not rest.startswith("/"):
+                self.fail("file URL must be an absolute path, e.g. file:///home/me/clip.mkv")
+            if "?" in rest or "#" in rest:
+                self.fail(f"file URL must not carry a query or fragment: {source}")
+            return f"file://{rest}"
+        self.fail(f"unsupported URL scheme '{scheme}' (use http, https, or file)")
 
-while (($#)); do
-	case $1 in
-	-h | --help)
-		usage
-		exit 0
-		;;
-	-n | --dry-run)
-		DRY_RUN=1
-		;;
-	--clipboard)
-		USE_CLIPBOARD=1
-		;;
-	-t | --target)
-		(($# >= 2)) || usage_error "--target requires an address"
-		TARGET_OPTION=$2
-		shift
-		;;
-	--target=*)
-		TARGET_OPTION=${1#*=}
-		;;
-	--direct)
-		FORCE_DIRECT=1
-		;;
-	--daemon)
-		REQUIRE_DAEMON=1
-		;;
-	--no-notify)
-		NOTIFY=0
-		;;
-	-w | --wait)
-		WAIT=1
-		;;
-	--wait=*)
-		WAIT=1
-		WAIT_SECONDS=${1#*=}
-		if [[ ! $WAIT_SECONDS =~ ^[0-9]+$ ]] || ((WAIT_SECONDS < 1)); then
-			usage_error "--wait needs a positive number of seconds"
-		fi
-		;;
-	--socket)
-		(($# >= 2)) || usage_error "--socket requires a path"
-		SOCKET_OVERRIDE=$2
-		shift
-		;;
-	--socket=*)
-		SOCKET_OVERRIDE=${1#*=}
-		;;
-	--)
-		shift
-		while (($#)); do
-			POSITIONAL+=("$1")
-			shift
-		done
-		break
-		;;
-	-*)
-		usage_error "unknown option: $1"
-		;;
-	*)
-		POSITIONAL+=("$1")
-		;;
-	esac
-	shift
-done
+    def validate_target(self, target):
+        if len(target) > 253:
+            self.fail(f"receiver address is too long: {target[:40]}...")
+        if target.startswith("-") or not re.match(r"^[A-Za-z0-9._:%-]+$", target):
+            self.fail(f"invalid receiver address '{target}': expected an IP address or host name")
+        return target
 
-if ((${#POSITIONAL[@]} > 2)); then
-	usage_error "too many arguments: expected [SOURCE] [TARGET]"
-fi
+    @staticmethod
+    def describe_source(source):
+        if source.startswith("file://"):
+            path = source[len("file://"):]
+            if path.lower().startswith("localhost/"):
+                path = path[len("localhost"):]
+            return os.path.basename(path)
+        if "://" in source:
+            return re.split(r"[/?#]", source.split("://", 1)[1], maxsplit=1)[0]
+        return os.path.basename(source)
 
-SOCKET=${SOCKET_OVERRIDE:-$(default_socket)}
+    def print_command(self, argv):
+        import shlex
+        print(f"{PROG}: would run: " + " ".join(shlex.quote(a) for a in argv))
 
-SOURCE=${POSITIONAL[0]:-}
-POSITIONAL_TARGET=${POSITIONAL[1]:-}
-if [[ -n $TARGET_OPTION && -n $POSITIONAL_TARGET ]]; then
-	usage_error "give the receiver once: as the TARGET argument or with --target"
-fi
-TARGET=${TARGET_OPTION:-$POSITIONAL_TARGET}
+    # -- argument handling --------------------------------------------------
 
-if ((USE_CLIPBOARD)); then
-	SOURCE=
-fi
-if [[ -z $SOURCE ]]; then
-	SOURCE=$(trim "$(clipboard_text)")
-	if [[ -z $SOURCE ]]; then
-		fail "the clipboard is empty; pass a URL or file as an argument"
-	fi
-fi
+    def parse(self, argv):
+        positional = []
+        target_option = ""
+        i = 0
+        while i < len(argv):
+            arg = argv[i]
+            if arg in ("-h", "--help"):
+                print(USAGE.format(prog=PROG))
+                sys.exit(0)
+            elif arg in ("-n", "--dry-run"):
+                self.dry_run = True
+            elif arg == "--clipboard":
+                self.use_clipboard = True
+            elif arg in ("-t", "--target"):
+                if i + 1 >= len(argv):
+                    self.usage_error("--target requires an address")
+                i += 1
+                target_option = argv[i]
+            elif arg.startswith("--target="):
+                target_option = arg[len("--target="):]
+            elif arg == "--direct":
+                self.force_direct = True
+            elif arg == "--daemon":
+                self.require_daemon = True
+            elif arg == "--no-notify":
+                self.notify_enabled = False
+            elif arg in ("-w", "--wait"):
+                self.wait = True
+            elif arg.startswith("--wait="):
+                self.wait = True
+                raw = arg[len("--wait="):]
+                if not raw.isdigit() or int(raw) < 1:
+                    self.usage_error("--wait needs a positive number of seconds")
+                self.wait_seconds = int(raw)
+            elif arg == "--socket":
+                if i + 1 >= len(argv):
+                    self.usage_error("--socket requires a path")
+                i += 1
+                self.socket_override = argv[i]
+            elif arg.startswith("--socket="):
+                self.socket_override = arg[len("--socket="):]
+            elif arg.startswith("--user-agent="):
+                self.user_agent = arg[len("--user-agent="):]
+            elif arg.startswith("--referrer="):
+                self.referrer = arg[len("--referrer="):]
+            elif arg.startswith("--header="):
+                self.extra_headers.append(arg[len("--header="):])
+            elif arg == "--resolve":
+                self.force_resolve = True
+            elif arg == "--":
+                positional.extend(argv[i + 1:])
+                break
+            elif arg.startswith("-") and arg != "-":
+                self.usage_error(f"unknown option: {arg}")
+            else:
+                positional.append(arg)
+            i += 1
 
-SOURCE=$(normalize_source "$SOURCE") || exit 1
+        if len(positional) > 2:
+            self.usage_error("too many arguments: expected [SOURCE] [TARGET]")
+        self.socket = self.socket_override or self.default_socket()
 
-if [[ -z $TARGET && -n ${DOUBLETAKE_TARGET:-} ]]; then
-	TARGET=$DOUBLETAKE_TARGET
-fi
+        source = positional[0] if positional else ""
+        positional_target = positional[1] if len(positional) > 1 else ""
+        if target_option and positional_target:
+            self.usage_error("give the receiver once: as the TARGET argument or with --target")
+        target = target_option or positional_target
 
-if ((FORCE_DIRECT && REQUIRE_DAEMON)); then
-	usage_error "--direct and --daemon cannot be combined"
-fi
+        if self.use_clipboard:
+            source = ""
+        if not source:
+            source = self.trim(self.clipboard_text())
+            if not source:
+                self.fail("the clipboard is empty; pass a URL or file as an argument")
+        source = self.normalize_source(source)
 
-# Validate an explicit receiver before touching the daemon at all.
-if [[ -n $TARGET ]]; then
-	TARGET=$(validate_target "$TARGET") || exit 1
-fi
+        if not target and os.environ.get("DOUBLETAKE_TARGET"):
+            target = os.environ["DOUBLETAKE_TARGET"]
 
-USE_DAEMON=0
-if ((!FORCE_DIRECT)); then
-	if daemon_responds; then
-		USE_DAEMON=1
-	elif ((REQUIRE_DAEMON)); then
-		fail "the doubletake daemon is not available at ${SOCKET:-<unset>}"
-	fi
-fi
+        if self.force_direct and self.require_daemon:
+            self.usage_error("--direct and --daemon cannot be combined")
 
-if [[ -z $TARGET ]]; then
-	if ((!USE_DAEMON)); then
-		fail "no receiver given and no daemon to discover one; pass TARGET or set DOUBLETAKE_TARGET"
-	fi
-	TARGET=$(first_device) || exit 1
-fi
+        # Validate an explicit receiver before touching the daemon at all.
+        if target:
+            target = self.validate_target(target)
+        return source, target
 
-if ((!DRY_RUN)); then
-	notify "Casting to $TARGET" "$(describe_source "$SOURCE")"
-fi
+    # -- execution ------------------------------------------------------------
 
-if ((USE_DAEMON)); then
-	if ((DRY_RUN)); then
-		print_command "$DOUBLETAKE_BIN" ctl -socket "$SOCKET" play "$SOURCE" "$TARGET"
-		exit 0
-	fi
-	if output=$(ctl play "$SOURCE" "$TARGET" 2>&1); then
-		printf '%s: casting via daemon: %s -> %s\n' "$PROG" "$SOURCE" "$TARGET"
-	else
-		message=$(printf '%s\n' "$output" | sed -n 's/^error:[[:space:]]*//p' | head -n 1)
-		fail "${message:-doubletake ctl play failed}" "$output"
-	fi
-	if ((WAIT)); then
-		if wait_for_streaming "$TARGET"; then
-			printf '%s: streaming on %s\n' "$PROG" "$TARGET"
-			notify "Casting to $TARGET" "streaming"
-		else
-			fail "the daemon did not report a streaming session on $TARGET within ${WAIT_SECONDS}s"
-		fi
-	fi
-	exit 0
-fi
+    def headers(self):
+        out = {}
+        if self.user_agent:
+            out["User-Agent"] = self.user_agent
+        if self.referrer:
+            out["Referer"] = self.referrer
+        for entry in self.extra_headers:
+            if ":" in entry:
+                name, _, value = entry.partition(":")
+                out[name.strip()] = value.strip()
+        return out
 
-if ((DRY_RUN)); then
-	print_command "$DOUBLETAKE_BIN" -target "$TARGET" -timing ntp -video-source "$SOURCE"
-	exit 0
-fi
+    def run(self, argv):
+        source, target = self.parse(sys.argv[1:])
 
-printf '%s: casting directly (no daemon): %s -> %s\n' "$PROG" "$SOURCE" "$TARGET"
-if ! "$DOUBLETAKE_BIN" -target "$TARGET" -timing ntp -video-source "$SOURCE"; then
-	fail "doubletake could not cast $SOURCE to $TARGET (direct mode)"
-fi
-notify "Casting to $TARGET" "finished"
+        use_daemon = False
+        if not self.force_direct:
+            if self.daemon_responds():
+                use_daemon = True
+            elif self.require_daemon:
+                self.fail(f"the doubletake daemon is not available at {self.socket or '<unset>'}")
+
+        if not target:
+            if not use_daemon:
+                self.fail("no receiver given and no daemon to discover one; pass TARGET or set DOUBLETAKE_TARGET")
+            target = self.first_device()
+
+        # Page-URL resolution happens before any network-facing cast attempt,
+        # but never in dry-run mode (which must stay offline).
+        if not self.dry_run and (self.force_resolve or needs_resolution(source)):
+            resolved = resolve_with_ytdlp(source)
+            if resolved:
+                source = resolved
+
+        headers = self.headers()
+        use_proxy = bool(headers)
+
+        if use_daemon:
+            return self.run_daemon(source, target, headers, use_proxy)
+        return self.run_direct(source, target, use_proxy)
+
+    def run_daemon(self, source, target, headers, use_proxy):
+        proxy = Proxy(headers) if use_proxy else None
+        play_source = proxy.local_url(source) if proxy else source
+        try:
+            if self.dry_run:
+                self.print_command(self.ctl_argv(["play", source, target]))
+                return 0
+            self.notify(f"Casting to {target}", self.describe_source(source))
+            proc = self.ctl("play", play_source, target, timeout=60)
+            if proc is None or proc.returncode != 0:
+                combined = ""
+                if proc is not None:
+                    combined = (proc.stdout or "") + (proc.stderr or "")
+                message = ""
+                for line in combined.splitlines():
+                    if line.startswith("error:"):
+                        message = line[len("error:"):].strip()
+                        break
+                self.fail(message or "doubletake ctl play failed", combined)
+            print(f"{PROG}: casting via daemon: {source} -> {target}")
+            if self.wait:
+                if self.wait_for_streaming(target):
+                    print(f"{PROG}: streaming on {target}")
+                    self.notify(f"Casting to {target}", "streaming")
+                else:
+                    self.fail(f"the daemon did not report a streaming session on {target} within {self.wait_seconds}s")
+            if proxy:
+                # The daemon fetches through the proxy for the whole cast, so
+                # this process must outlive the ctl call and serve until the
+                # stream ends (or the user stops it).
+                print(f"{PROG}: serving via local header proxy; Ctrl-C to stop", file=sys.stderr)
+                self.serve_proxy_until_stream_ends(target, proxy)
+            return 0
+        finally:
+            if proxy:
+                proxy.stop()
+
+    def serve_proxy_until_stream_ends(self, target, proxy):
+        stop = threading.Event()
+
+        def on_signal(_signum, _frame):
+            stop.set()
+
+        old_int = signal.signal(signal.SIGINT, on_signal)
+        old_term = signal.signal(signal.SIGTERM, on_signal)
+        try:
+            started = time.monotonic()
+            while not stop.is_set():
+                time.sleep(1)
+                if time.monotonic() - started < 2:
+                    continue
+                state = self.stream_state(target)
+                if state not in ("streaming", "connecting", "pin_required"):
+                    break
+        finally:
+            signal.signal(signal.SIGINT, old_int)
+            signal.signal(signal.SIGTERM, old_term)
+            if stop.is_set():
+                self.ctl("disconnect", target, timeout=20)
+
+    def run_direct(self, source, target, use_proxy):
+        # Locate the foreground binary/proxy before printing the dry run.
+        if self.dry_run:
+            self.print_command([DOUBLETABLE, "-target", target, "-timing", "ntp",
+                                "-video-source", source])
+            return 0
+        self.notify(f"Casting to {target}", self.describe_source(source))
+        print(f"{PROG}: casting directly (no daemon): {source} -> {target}")
+        proxy = Proxy(self.headers()) if use_proxy else None
+        play_source = proxy.local_url(source) if proxy else source
+        argv = [DOUBLETABLE, "-target", target, "-timing", "ntp",
+                "-video-source", play_source]
+        try:
+            proc = subprocess.Popen(argv)
+            try:
+                rc = proc.wait()
+            except KeyboardInterrupt:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                rc = 130
+        finally:
+            if proxy:
+                proxy.stop()
+        if rc != 0:
+            self.fail(f"doubletake could not cast {source} to {target} (direct mode)")
+        self.notify(f"Casting to {target}", "finished")
+        return 0
+
+
+def cli_main(argv):
+    return Cli().run(argv)
+
+
+def main():
+    base = os.path.basename(sys.argv[0]) or "doubletake-cast"
+    argv = sys.argv[1:]
+    if base in ("mpv", "dt-cast") or "--mpv" in argv:
+        return mpv_main([a for a in argv if a != "--mpv"])
+    return cli_main(argv)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

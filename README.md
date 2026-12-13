@@ -42,19 +42,20 @@ capture requirements, and troubleshooting.
   `-media-referrer`, repeatable `-media-header`, or
   `ctl play --user-agent=... --referrer=... --header="Name: value"`.
   Headers cover the initial fetch; HLS segment requests made by `hlsdemux`'s
-  internal fetchers are not covered (see `dt-cast` below).
+  internal fetchers are not covered (see the mpv mode of `doubletake-cast` below).
 - **HDR media encoding (`-hdr`, experimental).** Media playback can encode
   10-bit HEVC Main10 (P010 input, BT.2020/PQ) with NVENC. Screen capture
   stays SDR. SETUP HDR-mode negotiation is not implemented yet, so treat this
   as opt-in and unverified against a receiver.
-- **`dt-cast` (`extras/dt-cast`).** An mpv-shaped shim for players such as
-  [IPTVnator](https://github.com/4gray/iptvnator): it speaks mpv's CLI and
+- **`doubletake-cast` is also an mpv shim.** Invoked as `mpv`/`dt-cast`
+  (symlink) or with `--mpv`, the same tool impersonates mpv for players such
+  as [IPTVnator](https://github.com/4gray/iptvnator): it speaks mpv's CLI and
   JSON IPC (`loadfile`, `quit`, pause), runs a header-injecting loopback
   proxy (including HLS playlist rewriting, since `hlsdemux`'s fragment
   fetchers inherit no headers), handles raw chunked MPEG-TS, and resolves
   watch pages (YouTube, Vimeo, Twitch, ...) through `yt-dlp` first. Point
-  IPTVnator's custom MPV path at it — or run `dt-cast <url>` directly — and
-  playback goes to the TV with no window and no screen capture.
+  IPTVnator's custom MPV path at it and playback goes to the TV with no
+  window and no screen capture.
 - **URL casting plumbing.** `scripts/doubletake-cast` (URL/file/clipboard to
   `ctl play`, with a foreground fallback), the loopback cast endpoint
   `cmd/doubletake-cast-server` (`POST /cast`, `GET /health`), a systemd user
@@ -286,11 +287,12 @@ display if you omit the target. Use `doubletake ctl disconnect TARGET` to stop e
 [casting from a URL](docs/cast-url.md), including the Stremio workflow.
 
 For header-gated feeds and players that launch `mpv` (for example IPTVnator),
-point them at `extras/dt-cast`: it impersonates mpv (including its IPC socket),
-injects the headers the player was given through a loopback proxy, rewrites HLS
-playlists so segments are covered too, handles raw chunked MPEG-TS, and resolves
-watch pages through `yt-dlp`. See the module docstring at the top of
-`extras/dt-cast` for arguments and environment variables.
+point them at `doubletake-cast` (via a `dt-cast` or `mpv` symlink, or
+`--mpv`): it impersonates mpv including its IPC socket, injects the headers
+the player was given through a loopback proxy, rewrites HLS playlists so
+segments are covered too, handles raw chunked MPEG-TS, and resolves watch
+pages through `yt-dlp`. See the module docstring at the top of
+`scripts/doubletake-cast` for arguments and environment variables.
 
 ## Multiple receivers
 
