@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -55,8 +56,14 @@ func TestCapturePreparationFailedStartReleasesTransferredResources(t *testing.T)
 		kind: capturePreparationWayland,
 		pwFd: portalFD,
 	}
-	if _, err := preparation.Start(1920, 1080); err == nil || !strings.Contains(err.Error(), "unknown encoder") {
-		t.Fatalf("failed Start error = %v, want deterministic encoder validation error", err)
+	_, startErr := preparation.Start(1920, 1080)
+	if startErr == nil {
+		t.Fatal("failed Start unexpectedly succeeded")
+	}
+	// On macOS the native capture attempts (and is refused by) TCC before the
+	// encoder name is validated, so only the cleanup invariants below apply.
+	if runtime.GOOS != "darwin" && !strings.Contains(startErr.Error(), "unknown encoder") {
+		t.Fatalf("failed Start error = %v, want deterministic encoder validation error", startErr)
 	}
 	if _, err := portalFD.Stat(); !errors.Is(err, os.ErrClosed) {
 		t.Fatalf("transferred portal FD after failed Start: %v, want os.ErrClosed", err)

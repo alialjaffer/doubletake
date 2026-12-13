@@ -517,6 +517,17 @@ func (p *CapturePreparation) startWithContextAndCodec(lifetime context.Context, 
 	portal := p.portal
 	streamSize := p.streamSize
 	if !HasInProcessGStreamer() && openNativeVideo != nil {
+		// Native capture never consumes portal resources, but Start has taken
+		// ownership of them (p.used is set), so release them here exactly as
+		// the GStreamer path does when it fails.
+		if pwFd != nil {
+			_ = pwFd.Close()
+			p.pwFd = nil
+		}
+		if portal != nil {
+			_ = portal.Close()
+			p.portal = nil
+		}
 		p.mu.Unlock()
 		return openNativeVideo(startupCtx, captureCtx, cfg, kind == capturePreparationTest)
 	}

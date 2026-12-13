@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -23,6 +24,16 @@ const portalTestInterface = "org.doubletake.PortalTest"
 
 func TestProbeWaylandDisplayUsesCompositorSocket(t *testing.T) {
 	runtimeDir := t.TempDir()
+	if runtime.GOOS == "darwin" {
+		// macOS sun_path is 104 bytes; t.TempDir() paths under
+		// /var/folders exceed it, so bind the probe socket somewhere short.
+		short, err := os.MkdirTemp("/tmp", "dtwl")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(short) })
+		runtimeDir = short
+	}
 	relativePath := "wayland-test"
 	absolutePath := filepath.Join(runtimeDir, relativePath)
 	listener, err := net.Listen("unix", absolutePath)

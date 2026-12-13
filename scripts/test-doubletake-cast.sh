@@ -17,6 +17,11 @@ log=$scratch/calls.log
 notes=$scratch/notes.log
 media=$scratch/clip.mkv
 printf 'not really a video\n' >"$media"
+# The tool resolves sources with realpath; on macOS /var is a symlink to
+# /private/var, so canonicalise the expectation the same way.
+if command -v realpath >/dev/null 2>&1; then
+	media=$(realpath "$media")
+fi
 sock=$scratch/doubletake.sock
 export STUB_LOG=$log STUB_NOTES=$notes STUB_CLIPBOARD=$scratch/clipboard
 
