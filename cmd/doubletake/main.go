@@ -132,6 +132,7 @@ func main() {
 	bitrate := flag.Int("bitrate", 0, "Video bitrate in kbps (0 = automatic adaptive budget)")
 	targetLatencyMs := flag.Int("target-latency-ms", 0, "Joint audio/video playout latency in milliseconds (0 = connection profile; daemon mirrors use 250 ms and direct audio uses 2 s)")
 	hwaccel := flag.String("hwaccel", "auto", "Encoder: auto, nvenc, vaapi, v4l2, openh264, none (x264/x265)")
+	captureBackend := flag.String("capture-backend", "auto", "Wayland capture pipeline: auto (GPU when usable), gl (require GPU), system (CPU only)")
 	videoCodec := flag.String("video-codec", "auto", "Screen codec: auto, h264, or hevc (auto selects the highest usable receiver mode)")
 	testMode := flag.Bool("test", false, "Use synthetic video instead of screen capture for debugging")
 	videoSource := flag.String("video-source", "", "Play media from a file, HTTP(S) URL, or - for stdin (requires a GStreamer build)")
@@ -224,25 +225,26 @@ func main() {
 
 	if *daemonize {
 		runDaemon(daemon.Config{
-			SocketPath:   *socketPath,
-			CredFile:     *credFile,
-			CredBackend:  *credBackend,
-			FPS:          *fps,
-			TargetWidth:  targetVideo.width,
-			TargetHeight: targetVideo.height,
-			Bitrate:      *bitrate,
-			PortMin:      portMin,
-			PortMax:      portMax,
-			HWAccel:      *hwaccel,
-			VideoCodec:   airplay.VideoCodec(*videoCodec),
-			Debug:        *debug,
-			TestMode:     *testMode,
-			NoAudio:      *noAudio,
-			NoVideo:      *noVideo,
-			AudioSource:  airplay.AudioSource(*audioSource),
-			ShowCursor:   !*noCursor,
-			ForceNTP:     *timing == "ntp",
-			Code:         credential,
+			SocketPath:     *socketPath,
+			CredFile:       *credFile,
+			CredBackend:    *credBackend,
+			FPS:            *fps,
+			TargetWidth:    targetVideo.width,
+			TargetHeight:   targetVideo.height,
+			Bitrate:        *bitrate,
+			CaptureBackend: *captureBackend,
+			PortMin:        portMin,
+			PortMax:        portMax,
+			HWAccel:        *hwaccel,
+			VideoCodec:     airplay.VideoCodec(*videoCodec),
+			Debug:          *debug,
+			TestMode:       *testMode,
+			NoAudio:        *noAudio,
+			NoVideo:        *noVideo,
+			AudioSource:    airplay.AudioSource(*audioSource),
+			ShowCursor:     !*noCursor,
+			ForceNTP:       *timing == "ntp",
+			Code:           credential,
 		})
 		return
 	}
@@ -600,14 +602,15 @@ func main() {
 	// information. Some current receivers omit displays before that session
 	// exists; committing the pipeline earlier silently selects the 720p fallback.
 	captureCfg := airplay.CaptureConfig{
-		FPS:           *fps,
-		Bitrate:       *bitrate,
-		HWAccel:       *hwaccel,
-		VideoCodec:    airplay.VideoCodec(*videoCodec),
-		MediaSource:   *videoSource,
-		X11WindowID:   xid,
-		X11WindowName: *x11WindowName,
-		ShowCursor:    !*noCursor,
+		FPS:            *fps,
+		Bitrate:        *bitrate,
+		CaptureBackend: *captureBackend,
+		HWAccel:        *hwaccel,
+		VideoCodec:     airplay.VideoCodec(*videoCodec),
+		MediaSource:    *videoSource,
+		X11WindowID:    xid,
+		X11WindowName:  *x11WindowName,
+		ShowCursor:     !*noCursor,
 	}
 	if *testMode {
 		if *noAudio {

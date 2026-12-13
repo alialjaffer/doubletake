@@ -74,10 +74,6 @@ func TestCapturePipelineFrameVerification(t *testing.T) {
 	} {
 		plan := plan
 		if plan.mode == waylandPipelineGLScale {
-			if !glWaylandCaptureEnabled() {
-				t.Logf("skipping the GL plan: set DOUBLETAKE_GL_CAPTURE=1 or run scripts/verify-capture-frames.sh --gl")
-				continue
-			}
 			for _, element := range glWaylandElements {
 				if !hasGstElement(element) {
 					t.Skipf("GStreamer element %s is unavailable", element)

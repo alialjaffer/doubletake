@@ -62,7 +62,7 @@ func TestCapturePipelineCPUBudget(t *testing.T) {
 		{"before", previousSystemPipelineArgs(t, encoder, "18", captureCPUSourceW, captureCPUSourceH, buffers)},
 		{"after", captureArgsForSyntheticSource(t, encoder, waylandPipelineSystemMemory, "18", captureCPUSourceW, captureCPUSourceH, buffers, true)},
 	}
-	if glWaylandCaptureEnabled() {
+	{
 		for _, element := range glWaylandElements {
 			if !hasGstElement(element) {
 				t.Skipf("GStreamer element %s is unavailable", element)

@@ -1152,7 +1152,7 @@ func TestVAPostprocPlainRawWaylandPipelineRejectsUnknownFormat(t *testing.T) {
 	if canBuildVAPostprocPlainRawWaylandVideoPipeline(encoder, func(string) bool { return true }) {
 		t.Fatal("unknown vapostproc output format was treated as supported")
 	}
-	pipeline := buildWaylandVideoPipeline(3, 42, 30, encoder, 1920, 1080, [2]int{}, true, func(string) bool { return true })
+	pipeline := buildWaylandVideoPipeline(3, 42, 30, encoder, 1920, 1080, [2]int{}, true, func(string) bool { return true }, "system")
 	if strings.Contains(strings.Join(pipeline, " "), "vapostproc") {
 		t.Fatalf("unknown format did not use the validated CPU fallback: %s", strings.Join(pipeline, " "))
 	}
@@ -1237,7 +1237,7 @@ func TestWaylandEncoderPathMatrix(t *testing.T) {
 	}
 	for _, test := range encoders {
 		t.Run(test.name, func(t *testing.T) {
-			pipeline := buildWaylandVideoPipeline(3, 42, 30, test.encoder, 1280, 720, [2]int{3072, 1920}, true, hasVA)
+			pipeline := buildWaylandVideoPipeline(3, 42, 30, test.encoder, 1280, 720, [2]int{3072, 1920}, true, hasVA, "system")
 			joined := strings.Join(pipeline, " ")
 			gotNativeVA := strings.Contains(joined, "memory:VAMemory")
 			if gotNativeVA != test.wantVA {
@@ -1259,7 +1259,7 @@ func TestWaylandEncoderPathMatrix(t *testing.T) {
 
 func TestWaylandPipelineIgnoresPortalCoordinateSize(t *testing.T) {
 	encoder := encoderResult{parts: gstStage{"openh264enc"}, rawFormat: "I420"}
-	pipeline := buildWaylandVideoPipeline(3, 42, 30, encoder, 1920, 1080, [2]int{1536, 960}, false, func(string) bool { return true })
+	pipeline := buildWaylandVideoPipeline(3, 42, 30, encoder, 1920, 1080, [2]int{1536, 960}, false, func(string) bool { return true }, "system")
 	joined := strings.Join(pipeline, " ")
 	for _, portalDimension := range []string{"width=1536", "height=960"} {
 		if strings.Contains(joined, portalDimension) {
@@ -1552,7 +1552,7 @@ func TestWaylandCaptureFallbackReopensRemoteAndTransfersPortalOnce(t *testing.T)
 		},
 		{
 			name:  "VA scale to system memory",
-			plans: waylandCapturePlans(system, func(name string) bool { return name == "vapostproc" }),
+			plans: waylandCapturePlans(system, func(name string) bool { return name == "vapostproc" }, ""),
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -1686,7 +1686,7 @@ func TestWaylandCapturePlansRetainSelectedEncoderBackend(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			plans := waylandCapturePlans(encoder, hasElement)
+			plans := waylandCapturePlans(encoder, hasElement, "")
 			var elements []string
 			var modes []waylandPipelineMode
 			for _, plan := range plans {
@@ -1753,47 +1753,47 @@ func TestH264TestCaptureStartupProbePreservesRealGStreamerOutput(t *testing.T) {
 	}
 }
 
-func TestGLWaylandPlanIsOptIn(t *testing.T) {
+func TestGLWaylandPlanRespectsCaptureBackend(t *testing.T) {
 	stubPipeWireProvideClock(t, true)
 	encoder := encoderResult{parts: gstStage{"nvh265enc"}, rawFormat: "NV12", codec: VideoCodecHEVC}
 	allElements := func(string) bool { return true }
 
-	t.Setenv("DOUBLETAKE_GL_CAPTURE", "")
-	if glWaylandCaptureEnabled() {
-		t.Fatal("GL capture must stay opt-in")
+	// "system" is the explicit opt-out: no GL plan, and the CPU plan remains.
+	if canBuildGLWaylandVideoPipeline(encoder, allElements, "system") {
+		t.Fatal("GL plan was offered with the system backend")
 	}
-	if canBuildGLWaylandVideoPipeline(encoder, allElements) {
-		t.Fatal("GL plan was offered without an explicit opt-in")
-	}
-	for _, plan := range waylandCapturePlans(encoder, allElements) {
+	for _, plan := range waylandCapturePlans(encoder, allElements, "system") {
 		if plan.mode == waylandPipelineGLScale {
-			t.Fatalf("capture plans include the GL plan without an opt-in: %v", plan)
+			t.Fatalf("capture plans include the GL plan under the system backend: %v", plan)
 		}
 	}
 
-	t.Setenv("DOUBLETAKE_GL_CAPTURE", "1")
-	if !glWaylandCaptureEnabled() {
-		t.Fatal("DOUBLETAKE_GL_CAPTURE=1 did not enable the GL plan")
-	}
-	if !canBuildGLWaylandVideoPipeline(encoder, allElements) {
-		t.Fatal("GL plan was not offered with every GL element installed")
+	// "auto" (and the empty default) prefer the GPU plan when it can be built.
+	for _, backend := range []string{"", "auto", "gl"} {
+		if !canBuildGLWaylandVideoPipeline(encoder, allElements, backend) {
+			t.Fatalf("GL plan not offered for backend %q with every GL element installed", backend)
+		}
 	}
 	// A layout GL cannot render must keep the CPU plan: the GL plan downloads
 	// NV12 and has no conversion back to an arbitrary encoder layout.
-	if canBuildGLWaylandVideoPipeline(encoderResult{rawFormat: "I420"}, allElements) {
+	if canBuildGLWaylandVideoPipeline(encoderResult{rawFormat: "I420"}, allElements, "auto") {
 		t.Fatal("GL plan was offered for an encoder layout GL cannot produce")
 	}
 	for _, element := range glWaylandElements {
 		missing := element
 		has := func(name string) bool { return name != missing }
-		if canBuildGLWaylandVideoPipeline(encoder, has) {
+		if canBuildGLWaylandVideoPipeline(encoder, has, "gl") {
 			t.Fatalf("GL plan was offered without %s", missing)
 		}
+	}
+	// "gl" still retains the CPU plan as the runtime fallback.
+	plans := waylandCapturePlans(encoder, allElements, "gl")
+	if len(plans) < 2 || plans[len(plans)-1].mode != waylandPipelineSystemMemory {
+		t.Fatalf("gl backend must retain a system-memory fallback, got %d plans", len(plans))
 	}
 }
 
 func TestGLWaylandPipelineKeepsAspectFitAndDownloadBoundary(t *testing.T) {
-	t.Setenv("DOUBLETAKE_GL_CAPTURE", "1")
 	stubPipeWireProvideClock(t, true)
 	encoder := encoderResult{parts: gstStage{"nvh265enc"}, rawFormat: "NV12", codec: VideoCodecHEVC}
 	pipeline := buildGLWaylandVideoPipeline(3, 42, 30, encoder, 1920, 1080, false)

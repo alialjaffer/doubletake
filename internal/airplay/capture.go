@@ -31,6 +31,11 @@ type CaptureConfig struct {
 	VideoCodec  VideoCodec // empty/h264, auto (resolved before Start), or hevc
 	MediaSource string     // local media path, HTTP(S) URL, or "-" for stdin; empty selects the desktop
 
+	// CaptureBackend selects the Wayland capture pipeline: "auto" or empty
+	// prefers the GPU (GL) scaling plan when it can be built, "gl" requires
+	// it, and "system" keeps conversion and scaling on the CPU.
+	CaptureBackend string
+
 	// MaxWidth/MaxHeight select the encoded canvas advertised by the receiver.
 	// The captured image is aspect-fitted into it. Zero leaves the capture at
 	// its native size.
@@ -1171,7 +1176,7 @@ func vaPostprocSystemFormat(encoderFormat string) (string, bool) {
 	}
 }
 
-func waylandCapturePlans(encoder encoderResult, hasElement func(string) bool) []waylandCapturePlan {
+func waylandCapturePlans(encoder encoderResult, hasElement func(string) bool, backend string) []waylandCapturePlan {
 	plans := make([]waylandCapturePlan, 0, 2)
 	if canBuildVAWaylandVideoPipeline(encoder, hasElement) {
 		plans = append(plans, waylandCapturePlan{encoder: encoder, mode: waylandPipelineVAMemory})
@@ -1182,7 +1187,7 @@ func waylandCapturePlans(encoder encoderResult, hasElement func(string) bool) []
 		// cannot import the portal's DMA-BUF or map its new output.
 		plans = append(plans, waylandCapturePlan{encoder: encoder, mode: waylandPipelineVAPostprocPlainRaw})
 	}
-	if canBuildGLWaylandVideoPipeline(encoder, hasElement) {
+	if canBuildGLWaylandVideoPipeline(encoder, hasElement, backend) {
 		// Opt-in: scaling and the aspect fit run in GL. See
 		// buildGLWaylandVideoPipeline for why the source is converted to NV12
 		// before it is uploaded.
@@ -1269,12 +1274,16 @@ func buildSystemStagedVideoPipeline(source gstStage, encoder encoderResult, maxW
 // without any error on some NVIDIA/EGL combinations, so the plan never runs
 // unless it is asked for explicitly. Verify it with
 // scripts/verify-capture-frames.sh --gl before enabling it.
-func glWaylandCaptureEnabled() bool {
-	switch strings.ToLower(strings.TrimSpace(os.Getenv("DOUBLETAKE_GL_CAPTURE"))) {
-	case "1", "true", "yes", "on":
-		return true
-	default:
+// captureBackendAllowsGL reports whether the configured capture backend may
+// use the GL scaling plan. Empty and "auto" allow it whenever it can be built;
+// "system" never does; "gl" requires it (callers still fall back to the CPU
+// plan when the GL plan cannot be built).
+func captureBackendAllowsGL(backend string) bool {
+	switch strings.ToLower(strings.TrimSpace(backend)) {
+	case "system", "cpu":
 		return false
+	default:
+		return true
 	}
 }
 
@@ -1286,8 +1295,8 @@ var glWaylandElements = []string{"glupload", "glcolorconvert", "glvideomixer", "
 // canBuildGLWaylandVideoPipeline reports whether the opt-in GL plan applies.
 // The plan downloads its frames before the encoder, so it works with any encoder
 // whose input layout GL can render; that means NV12 today.
-func canBuildGLWaylandVideoPipeline(encoder encoderResult, hasElement func(string) bool) bool {
-	if !glWaylandCaptureEnabled() || hasElement == nil || encoder.rawFormat != "NV12" {
+func canBuildGLWaylandVideoPipeline(encoder encoderResult, hasElement func(string) bool, backend string) bool {
+	if !captureBackendAllowsGL(backend) || hasElement == nil || encoder.rawFormat != "NV12" {
 		return false
 	}
 	for _, element := range glWaylandElements {
@@ -1386,12 +1395,15 @@ func buildVAPostprocPlainRawWaylandVideoPipeline(fd int, nodeID uint32, fps int,
 // portal reports it in compositor coordinates, which may differ from the
 // negotiated pixel dimensions under fractional scaling. Both branches instead
 // fit the actual video stream directly to the receiver's canvas.
-func buildWaylandVideoPipeline(fd int, nodeID uint32, fps int, encoder encoderResult, maxWidth, maxHeight int, _ [2]int, timestampedOutput bool, hasElement func(string) bool) []string {
+func buildWaylandVideoPipeline(fd int, nodeID uint32, fps int, encoder encoderResult, maxWidth, maxHeight int, sourceSize [2]int, timestampedOutput bool, hasElement func(string) bool, backend string) []string {
 	if canBuildVAWaylandVideoPipeline(encoder, hasElement) {
 		return buildVAWaylandVideoPipeline(fd, nodeID, fps, encoder, maxWidth, maxHeight, timestampedOutput)
 	}
 	if canBuildVAPostprocPlainRawWaylandVideoPipeline(encoder, hasElement) {
 		return buildVAPostprocPlainRawWaylandVideoPipeline(fd, nodeID, fps, encoder, maxWidth, maxHeight, timestampedOutput)
+	}
+	if canBuildGLWaylandVideoPipeline(encoder, hasElement, backend) {
+		return buildGLWaylandVideoPipeline(fd, nodeID, fps, encoder, maxWidth, maxHeight, timestampedOutput)
 	}
 	return buildSystemWaylandVideoPipeline(fd, nodeID, fps, encoder, maxWidth, maxHeight, timestampedOutput)
 }
@@ -1443,7 +1455,7 @@ func startPreparedWaylandCapture(startupCtx, captureCtx context.Context, cfg Cap
 		return nil, fmt.Errorf("prepared Wayland capture is missing portal resources")
 	}
 	return startPreparedWaylandCapturePlans(startupCtx, captureCtx, cfg,
-		waylandCapturePlans(encoder, hasGstElement), nodeID, pwFd, portal,
+		waylandCapturePlans(encoder, hasGstElement, cfg.CaptureBackend), nodeID, pwFd, portal,
 		portal.openPipeWireRemote, streamSize, timestampedOutput,
 		startWaylandCaptureAttempt, probeVideoCaptureStartup)
 }
