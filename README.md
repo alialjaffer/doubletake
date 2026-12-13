@@ -194,6 +194,10 @@ receiver needs an interactive PIN. For example, pipe Streamlink output with
 With a running daemon, `play` accepts a file or URL and uses the first free
 display if you omit the target. Use `doubletake ctl disconnect TARGET` to stop early.
 
+`scripts/doubletake-cast` wraps this for URLs from other apps (clipboard,
+"Open with", a loopback HTTP endpoint); see
+[casting from a URL](docs/cast-url.md), including the Stremio workflow.
+
 ## Multiple receivers
 
 Start the daemon, then control it from another terminal:
