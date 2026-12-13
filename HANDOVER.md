@@ -351,6 +351,35 @@ Status at 2026-12-13 (all landed on `main` unless noted):
 - **P7 fork maintenance: DONE.** `upstream` remote added; all work landed on
   `main`; stale branches removed; `airpods-status` shell-version fixed to
   include 51 (loads at next login).
+- **Media PTS robustness: DONE.** Two bugs found by live HDR casts: (1) the
+  C `source-setup` hook was connected to `GstPipeline` instead of the playbin
+  inside it, silently dropping media headers - now walks the bin tree;
+  (2) a buffered file whose PTS lags the receiver anchor underflowed the
+  mapping and dropped its tail (510 frames / ~17 s, perceived as end-of-cast
+  slowdown while sender RSS stayed flat) - unmappable media PTS now clamps
+  to "now" and unmappable frames drop-and-resync instead of ending the
+  stream. Sender RAM was NOT filling; the age was downstream buffering.
+- **Self-receiver filter: DONE.** `doubletake-cast` default target
+  resolution skips this machine's own AirPlay receiver (local IPs), which
+  otherwise wins "first free device" on a Mac and fails PIN pairing.
+- **macOS daemon dial decay: workaround documented.** A long-lived daemon
+  started from a plain SSH/nohup context progressively loses the ability to
+  dial (EHOSTUNREACH) while foreground/shell TCP keep working; a fresh
+  daemon from a login shell works instantly. Restart the Mac daemon after
+  sleep/wake if casts fail with `no route to host`. Root cause unidentified;
+  keep an eye on it.
+- **TV wedge diagnosis: DONE (dev mode enabled).** The AirPlay service
+  (/usr/sbin/airplay, supervised by ls-hubd) dies on session teardown -
+  7000 refuses within seconds of a clean disconnect while ping/mDNS stay
+  up - and only sometimes self-recovers. Dev-mode SSH works
+  (key in ~/.ssh/lgtv55_nopass), but prisoner cannot restart anything: no
+  sudo binary, systemctl bus denied, cannot signal root processes, no
+  journal access. Remote reset is therefore still manual. Procedure and
+  recon are recorded in ~/docs/lgtv-devmode-reminder.md.
+- **Google Cast spoofing: CLOSED, will not build.** Stock Chrome/YouTube
+  senders require a Google-PKI device-authentication signature; a fake
+  receiver is rejected regardless of effort. Copy-link -> dt-cast
+  (yt-dlp) remains the YouTube route.
 
 
 ### P1 - Land the GL capture path properly
@@ -423,6 +452,9 @@ mode, so a cast endpoint may only need to call `ctl play`.
 
 ### P5 - HDR
 
+**Done and verified on the LG** (see status block). The rest of this section
+is the original scoping analysis, kept for context.
+
 Screen capture is SDR by design; `internal/airplay/capture.go` says the encoder
 is kept on 8-bit HEVC Main because "screen capture is SDR ... the sender's HDR
 path selects a display HDR mode before using 10-bit video". Receiver-side
@@ -459,6 +491,33 @@ indicator: volume slider, per-device stream details, and a "cast media" entry.
   (metadata stops at 50) and therefore not loading.
 
 ---
+
+### Live verification checklist (next TV session, in order)
+
+TV must be awake with AirPlay up first (7000 accepts). The TV wedges its
+AirPlay service after most sessions, so expect to reset it between items.
+
+1. **HDR tail re-check** (fixed binary): cast the Jellyfin HDR10 sample
+   (`-hdr`, foreground or daemon) through EOS; confirm no PTS death and
+   HDR icon. Sync first if needed:
+   `sudo install -m755 ~/bin/doubletake-fork /usr/bin/doubletake`.
+2. **Media header proof**: UA-gated upstream on 127.0.0.1:18768
+   (`/tmp/fake-upstream-ua.py`, serves `/tmp/real-seg.ts`, logs UA to
+   `/tmp/upstream-ua.log`; recreate both if /tmp was cleared). Cast
+   `http://127.0.0.1:18768/live.ts` with `-media-user-agent TestAgent/1.0`
+   (or via `ctl play --user-agent=...`) and confirm the upstream log shows
+   the header arriving through playbin.
+3. **Stremio (Fedora)**: Player options -> MPV (NOT the cast icon - that is
+   the DIAL path and fails 701 by design on this TV). Trampoline is
+   installed (`io.mpv.Mpv`); watch `journalctl --user -u doubletake -f`.
+4. **IPTVnator (Mac)**: MPV path `/Users/alialjaffer/.local/bin/dt-cast`,
+   play a channel with MPV. Restart the Mac daemon first if the Mac slept
+   (see macOS dial decay above).
+5. **Stremio (Mac)**: MPV external player (symlink at /usr/local/bin/mpv
+   already done). SwiftBar tile needs its one-time first-run setup click.
+6. **Ceiling probe LAST**: 4K60 mirror at -bitrate 110000 for ~20 s.
+   Overshoot crashes the TV's AirPlay service; reset afterwards and do
+   not re-attempt above 100 Mbit/s without expecting that.
 
 ## 5. Quick reference
 

@@ -393,9 +393,122 @@ class Cast:
         self.url = None
         self.started_at = None
         self.muted = False
-        self.entry_id = 0
+        self.entry_id = 0          # last reserved playlist entry id
+        self.current_entry = 0     # entry currently loaded, 0 = none
         self.broadcast = None  # callable(dict) set by IpcServer
         self.lock = threading.Lock()
+        self._play_lock = threading.Lock()
+        self.stop_requested = threading.Event()
+
+    def _ctl(self, *args, timeout=60):
+        return run_doubletake(doubletake_argv(None, args), timeout=timeout)
+
+    def _ctl_json(self, args, timeout=30):
+        proc = self._ctl(*args, timeout=timeout)
+        if proc is None or proc.returncode != 0 or not (proc.stdout or "").strip():
+            return None
+        try:
+            return json.loads(proc.stdout)
+        except ValueError:
+            return None
+
+    def reserve_entry(self):
+        """Reserve the next playlist entry id (mpv replies synchronously)."""
+        with self.lock:
+            self.entry_id += 1
+            return self.entry_id
+
+    def play(self, url, headers=None):
+        """Start (or replace) the cast synchronously. Returns the playlist
+        entry id, or 0 when the cast could not be started."""
+        entry = self.reserve_entry()
+        return entry if self._do_play(entry, url, headers) else 0
+
+    def play_async(self, url, headers=None):
+        """Reserve an entry and start the cast in a worker thread.
+
+        mpv replies to loadfile immediately with the new entry id and loads
+        asynchronously; frontends (IPTVnator) enforce a 2 s command deadline
+        and confirm playback from the file-loaded event, so the reply must
+        not wait for the cast itself to start."""
+        entry = self.reserve_entry()
+        threading.Thread(target=self._do_play, args=(entry, url, headers),
+                         daemon=True).start()
+        return entry
+
+    def _do_play(self, entry, url, headers):
+        with self._play_lock:
+            if headers:
+                self.proxy.headers.update(headers)
+            if self.force_resolve or needs_resolution(url):
+                resolved = resolve_with_ytdlp(url)
+                if resolved:
+                    url = resolved
+            if not self.target:
+                resp = self._ctl_json(["devices"])
+                picked = pick_remote_device((resp or {}).get("devices"))
+                if picked:
+                    self.target = picked
+            self.stop()
+            if self.broadcast:
+                self.broadcast({"event": "start-file",
+                                "playlist_entry_id": entry})
+            local = self.proxy.local_url(url)
+            args = ["play", local] + ([self.target] if self.target else [])
+            proc = self._ctl(*args)
+            ok = False
+            if proc is not None and proc.returncode == 0:
+                try:
+                    ok = json.loads(proc.stdout or "{}").get("ok", True)
+                except ValueError:
+                    ok = True
+            if not ok:
+                log("failed to start cast:", mask_url(url))
+                with self.lock:
+                    self.url = None
+                    self.started_at = None
+                    self.current_entry = 0
+                if self.broadcast:
+                    self.broadcast({"event": "end-file", "reason": "error",
+                                    "playlist_entry_id": entry,
+                                    "error_msg": "failed to start cast"})
+                return False
+            with self.lock:
+                self.url = url
+                self.started_at = time.monotonic()
+                self.current_entry = entry
+            log("casting", mask_url(url))
+            if self.broadcast:
+                # mpv emits file-loaded once the entry is actually playing;
+                # frontends (IPTVnator) wait for it to confirm playback.
+                self.broadcast({"event": "file-loaded",
+                                "playlist_entry_id": entry})
+            return True
+
+    def stop(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+# --------------------------------------------------------------------------
+# mpv-mode cast engine
+
+
+class Cast:
+    """One cast at a time, driven by mpv IPC (mpv mode only)."""
+
+    def __init__(self, headers, force_resolve=False):
+        self.proxy = Proxy(headers)
+        self.force_resolve = force_resolve
+        self.target = os.environ.get("DOUBLETAKE_TARGET", "")
+        self.url = None
+        self.started_at = None
+        self.muted = False
+        self.entry_id = 0          # last reserved playlist entry id
+        self.current_entry = 0     # entry currently loaded, 0 = none
+        self.broadcast = None  # callable(dict) set by IpcServer
+        self.lock = threading.Lock()
+        self._play_lock = threading.Lock()
         self.stop_requested = threading.Event()
 
     def _ctl(self, *args, timeout=60):
@@ -456,7 +569,8 @@ class Cast:
     def stop(self):
         if self.url is not None and self.broadcast:
             self.broadcast({"event": "end-file", "reason": "stop",
-                            "playlist_entry_id": self.entry_id})
+                            "playlist_entry_id": self.current_entry})
+        self.current_entry = 0
         args = ["disconnect"] + ([self.target] if self.target else [])
         self._ctl(*args, timeout=20)
         self.url = None
@@ -593,11 +707,10 @@ class IpcServer:
             return reply
         what = command[0]
         if what == "loadfile" and len(command) >= 2:
-            entry = self.cast.play(command[1], loadfile_options(command[2:]))
-            if entry:
-                reply["data"] = {"playlist_entry_id": entry}
-            else:
-                reply = {"request_id": request_id, "error": "failed to load"}
+            # Reply first (mpv does), load in the background: frontends give
+            # commands a 2 s deadline but confirm playback from events.
+            entry = self.cast.play_async(command[1], loadfile_options(command[2:]))
+            reply["data"] = {"playlist_entry_id": entry}
         elif what in ("stop", "quit", "quit-watch-later"):
             self.cast.stop()
             if what != "stop":
