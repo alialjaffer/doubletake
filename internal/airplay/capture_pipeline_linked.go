@@ -5,6 +5,7 @@ package airplay
 /*
 #cgo pkg-config: gstreamer-1.0 gstreamer-app-1.0 gstreamer-video-1.0
 #include <gst/gst.h>
+#include <gst/gstbin.h>
 #include <gst/app/gstappsink.h>
 #include <gst/app/gstappsrc.h>
 #include <gst/video/video-event.h>
@@ -92,6 +93,7 @@ static char *dt_bus_error(DTGstPipeline *p) {
 }
 
 static void dt_gst_pipeline_free(DTGstPipeline *p);
+static void dt_gst_connect_source_setup(GstElement *element, DTGstPipeline *pipeline);
 
 static char *dt_gst_init(void) {
 	GError *error = NULL;
@@ -159,10 +161,7 @@ static DTGstPipeline *dt_gst_pipeline_new(char **argv, gboolean playback, gboole
 	result->http_user_agent = g_strdup(http_user_agent);
 	result->http_extra_headers = g_strdup(http_extra_headers);
 	if (result->http_user_agent != NULL || result->http_extra_headers != NULL) {
-		// Playbin and uridecodebin both expose source-setup; connecting on the
-		// top element covers the source whichever one creates it.
-		g_signal_connect(pipeline, "source-setup",
-			G_CALLBACK(dt_gst_source_setup), result);
+		dt_gst_connect_source_setup(pipeline, result);
 	}
 	result->bus = gst_element_get_bus(pipeline);
 	if (gst_element_set_state(pipeline, GST_STATE_PLAYING) == GST_STATE_CHANGE_FAILURE) {
@@ -316,6 +315,27 @@ static int dt_gst_pipeline_request_key_frame(DTGstPipeline *p, char **error_out)
 		return 0;
 	}
 	return 1;
+}
+
+// Wires dt_gst_source_setup on every element in the bin that emits
+// source-setup (playbin, uridecodebin). The launch string's top element is a
+// GstPipeline containing the playbin, so connecting on the top element alone
+// misses it (and logs a GObject critical).
+static void dt_gst_connect_source_setup(GstElement *element, DTGstPipeline *pipeline) {
+	if (element == NULL) return;
+	if (g_signal_lookup("source-setup", G_OBJECT_TYPE(element)) != 0) {
+		g_signal_connect(element, "source-setup",
+			G_CALLBACK(dt_gst_source_setup), pipeline);
+	}
+	if (GST_IS_BIN(element)) {
+		GstIterator *iter = gst_bin_iterate_elements(GST_BIN(element));
+		GValue item = G_VALUE_INIT;
+		while (gst_iterator_next(iter, &item) == GST_ITERATOR_OK) {
+			dt_gst_connect_source_setup(GST_ELEMENT(g_value_get_object(&item)), pipeline);
+			g_value_unset(&item);
+		}
+		gst_iterator_free(iter);
+	}
 }
 
 static void dt_gst_pipeline_stop(DTGstPipeline *p) {
