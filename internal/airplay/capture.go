@@ -1020,13 +1020,17 @@ func waylandFramePacingStage() gstStage {
 // desktop, and pipewiresrc keepalives are not reliable across all portal and
 // PipeWire combinations. compositor's live aggregation clock continues after
 // the source goes idle without retaining a portal-owned buffer.
-
+//
+// The output pins BT.709 TV range. compositor otherwise invents its own default
+// colorimetry (SMPTE 170M at every canvas size, 4K included), which both costs
+// an extra matrix change and labels UHD streams with a matrix the receiver is
+// entitled to ignore.
 func waylandLiveCadenceStages(format string, width, height, fps int) []gstStage {
-	caps := fmt.Sprintf("video/x-raw,format=%s,pixel-aspect-ratio=1/1,framerate=%d/1", format, fps)
+	caps := fmt.Sprintf("video/x-raw,format=%s,pixel-aspect-ratio=1/1,framerate=%d/1,%s", format, fps, captureColorimetry)
 	if width > 1 && height > 1 {
 		caps = fmt.Sprintf(
-			"video/x-raw,format=%s,width=%d,height=%d,pixel-aspect-ratio=1/1,framerate=%d/1",
-			format, width&^1, height&^1, fps)
+			"video/x-raw,format=%s,width=%d,height=%d,pixel-aspect-ratio=1/1,framerate=%d/1,%s",
+			format, width&^1, height&^1, fps, captureColorimetry)
 	}
 	return []gstStage{
 		{"compositor", "force-live=true", "ignore-inactive-pads=true", "background=black"},
@@ -1204,29 +1208,46 @@ func systemMemoryStagingFormat(target string) string {
 	}
 }
 
+// captureColorimetry is the SDR colorimetry every capture frame carries. Screen
+// capture is sRGB on an SDR desktop, so the encoder is fed BT.709 with TV range
+// exactly like the receiver expects, at any canvas size.
+const captureColorimetry = "colorimetry=bt709"
+
 // buildSystemWaylandVideoPipeline negotiates system memory immediately after
-// pipewiresrc, before any element which may retain a portal buffer. Two
-// deliberately different raw layouts make the second videoconvert allocate a
-// fresh buffer even when the portal already supplies the encoder's format.
+// pipewiresrc, before any element which may retain a portal buffer.
 func buildSystemWaylandVideoPipeline(fd int, nodeID uint32, fps int, encoder encoderResult, maxWidth, maxHeight int, timestampedOutput bool) []string {
-	args := append([]string{"--quiet"}, pipeWireVideoSourceStage(fd, nodeID, fps, false)...)
+	return buildSystemStagedVideoPipeline(pipeWireVideoSourceStage(fd, nodeID, fps, false), encoder, maxWidth, maxHeight, fps, timestampedOutput)
+}
+
+// buildSystemStagedVideoPipeline joins a source that produces ordinary video to
+// the shared system-memory tail: one staging conversion that always allocates a
+// non-portal buffer, the source orientation, the encoder's own layout, the
+// aspect fit into the receiver canvas, the live cadence, and the encoder.
+//
+// Two deliberately different raw layouts are used for the two conversions so
+// neither can pass a portal-owned buffer through, even when the portal already
+// supplies the encoder's format. Reaching the encoder layout before scaling
+// keeps that second conversion at the source size; running it after the fit
+// repeats it across the whole receiver canvas (scripts/measure-capture-cpu.sh:
+// 85% of one core instead of 92% at 3840x2160@30 from a 2560x1440 source).
+func buildSystemStagedVideoPipeline(source gstStage, encoder encoderResult, maxWidth, maxHeight, fps int, timestampedOutput bool) []string {
+	args := append([]string{"--quiet"}, source...)
 	// Desktop pixels are square. PipeWire otherwise exposes a broad PAR range,
 	// whose minimum makes videoscale calculate incorrect borders for tall regions.
 	args = appendGstStage(args, gstStage{"video/x-raw(ANY),pixel-aspect-ratio=1/1"})
-	stagingFormat := systemMemoryStagingFormat(encoder.rawFormat)
 	args = appendGstStage(args, gstStage{"videoconvert"})
-	args = appendGstStage(args, gstStage{fmt.Sprintf("video/x-raw,format=%s", stagingFormat)})
+	args = appendGstStage(args, gstStage{fmt.Sprintf("video/x-raw,format=%s,%s", systemMemoryStagingFormat(encoder.rawFormat), captureColorimetry)})
 	// pipewiresrc translates SPA_META_VideoTransform into image-orientation
 	// tags. Apply these before fitting the receiver canvas; portal dimensions
 	// are logical coordinates and cannot identify the buffer's orientation.
 	args = appendGstStage(args, gstStage{"videoflip", "video-direction=auto"})
-	// Scale in the staging layout so the forced final conversion runs at the
-	// receiver canvas rather than at a potentially much larger HiDPI source size.
+	args = appendGstStage(args, gstStage{"videoconvert"})
+	args = appendGstStage(args, gstStage{fmt.Sprintf("video/x-raw,format=%s,%s", encoder.rawFormat, captureColorimetry)})
+	// videoscale adds the letterbox or pillarbox bars itself, in the encoder's
+	// 4:2:0 layout, and pins square pixels on the receiver canvas.
 	for _, stage := range receiverScaleStages(maxWidth, maxHeight) {
 		args = appendGstStage(args, stage)
 	}
-	args = appendGstStage(args, gstStage{"videoconvert"})
-	args = appendGstStage(args, gstStage{fmt.Sprintf("video/x-raw,format=%s", encoder.rawFormat)})
 	for _, stage := range waylandLiveCadenceStages(encoder.rawFormat, maxWidth, maxHeight, fps) {
 		args = appendGstStage(args, stage)
 	}

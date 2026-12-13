@@ -1083,18 +1083,18 @@ func TestSystemWaylandPipelineDetachesBeforeRetention(t *testing.T) {
 	wantOrder := []string{
 		"pipewiresrc", "fd=3", "path=42", "do-timestamp=true", "keepalive-time=34", "provide-clock=false",
 		"!", "video/x-raw(ANY),pixel-aspect-ratio=1/1",
-		"!", "videoconvert", "!", "video/x-raw,format=NV12",
+		"!", "videoconvert", "!", "video/x-raw,format=NV12,colorimetry=bt709",
 		"!", "videoflip", "video-direction=auto",
+		"!", "videoconvert", "!", "video/x-raw,format=I420,colorimetry=bt709",
 		"!", "videoscale", "add-borders=true", "!", "video/x-raw,width=1920,height=1080,pixel-aspect-ratio=1/1",
-		"!", "videoconvert", "!", "video/x-raw,format=I420",
 		"!", "compositor", "force-live=true", "ignore-inactive-pads=true", "background=black",
-		"!", "video/x-raw,format=I420,width=1920,height=1080,pixel-aspect-ratio=1/1,framerate=30/1",
+		"!", "video/x-raw,format=I420,width=1920,height=1080,pixel-aspect-ratio=1/1,framerate=30/1,colorimetry=bt709",
 		"!", "queue", "max-size-buffers=1", "max-size-bytes=0", "max-size-time=0", "leaky=downstream",
 		"!", "videorate", "name=doubletake-rate", "drop-only=true", "skip-to-first=true",
 		"!", "openh264enc",
 	}
 	if !containsPipelineSequence(pipeline, wantOrder) {
-		t.Fatalf("system conversion must preserve square pixels and own the frame before scaling, live cadence, queuing, and encoding:\n%s", joined)
+		t.Fatalf("system conversion must preserve square pixels and own the frame before orientation, the encoder layout, scaling, live cadence, queuing, and encoding:\n%s", joined)
 	}
 }
 
@@ -1115,7 +1115,7 @@ func TestVAPostprocPlainRawWaylandPipelineScalesBeforeRetention(t *testing.T) {
 		"!", "video/x-raw,format=P010_10LE",
 		"!", "videoscale", "add-borders=true", "!", "video/x-raw,width=1920,height=1080,pixel-aspect-ratio=1/1",
 		"!", "compositor", "force-live=true", "ignore-inactive-pads=true", "background=black",
-		"!", "video/x-raw,format=P010_10LE,width=1920,height=1080,pixel-aspect-ratio=1/1,framerate=30/1",
+		"!", "video/x-raw,format=P010_10LE,width=1920,height=1080,pixel-aspect-ratio=1/1,framerate=30/1,colorimetry=bt709",
 		"!", "queue", "max-size-buffers=1", "max-size-bytes=0", "max-size-time=0", "leaky=downstream",
 		"!", "videorate", "name=doubletake-rate", "drop-only=true", "skip-to-first=true",
 		"!", "nvh265enc",
@@ -1134,7 +1134,7 @@ func TestVAPostprocPlainRawWaylandPipelineConvertsX265LayoutAfterScale(t *testin
 		"!", "videoscale", "add-borders=true", "!", "video/x-raw,width=1920,height=1080,pixel-aspect-ratio=1/1",
 		"!", "videoconvert", "!", "video/x-raw,format=I420_10LE",
 		"!", "compositor", "force-live=true", "ignore-inactive-pads=true", "background=black",
-		"!", "video/x-raw,format=I420_10LE,width=1920,height=1080,pixel-aspect-ratio=1/1,framerate=30/1",
+		"!", "video/x-raw,format=I420_10LE,width=1920,height=1080,pixel-aspect-ratio=1/1,framerate=30/1,colorimetry=bt709",
 		"!", "queue", "max-size-buffers=1", "max-size-bytes=0", "max-size-time=0", "leaky=downstream",
 		"!", "videorate", "name=doubletake-rate", "drop-only=true", "skip-to-first=true",
 		"!", "x265enc",
