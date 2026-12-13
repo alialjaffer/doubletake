@@ -10,6 +10,86 @@ Mirror a desktop and audio to Apple TV, macOS, and compatible AirPlay receivers.
 See the [compatibility notes](docs/compatibility.md) for tested receivers,
 capture requirements, and troubleshooting.
 
+> **This is a maintained fork** (`alialjaffer/doubletake`), not the upstream
+> release. It started from upstream v0.7.0 and keeps every upstream feature;
+> the additions below are on top. Upstream is
+> [omarroth/doubletake](https://github.com/omarroth/doubletake); upstream
+> issues/PRs are not tracked here.
+
+## Features added in this fork
+
+- **PTP receivers that never send a clock now work.** Some AirTunes 377.40.x
+  TVs (LG, Samsung) advertise PTP but answer SETUP without a clock, then
+  restart their AirPlay service. The fallback reconnect now retries for up to
+  60 s, and `-timing ntp` skips PTP entirely (about 1 s to mirror instead of
+  ~30 s). See `-timing` below.
+- **GPU capture pipeline (`-capture-backend auto|gl|system`).** Scaling,
+  aspect fit and colour conversion run in GL memory (`glvideomixer` with
+  `keep-aspect-ratio` letterboxing, BT.709 caps pinned); the CPU only paces
+  frames. On the test host the direct-upload variant measured roughly a
+  third of the CPU of the system-memory path and carried 4K60 media at up to
+  100 Mbit/s; the shipped builder (below) is frame-verified at 12 Mbit/s and
+  its live ceiling should be re-measured on your hardware. The CPU path tops
+  out around 12 Mbit/s@30fps for 4K on the test host.
+  `scripts/verify-capture-frames.sh` asserts decoded luma values so a pipeline
+  that merely *starts* is never mistaken for one that works.
+- **Extended desktop (`-extend`).** Requests a virtual monitor from the
+  ScreenCast portal (source type `VIRTUAL`) so the receiver becomes a second
+  screen instead of a mirror. Falls back to a real monitor, with a log line,
+  when the portal does not advertise virtual sources.
+- **HTTP headers for media.** Providers that gate streams by User-Agent work
+  from `doubletake-cast`/`ctl play` directly: `-media-user-agent`,
+  `-media-referrer`, repeatable `-media-header`, or
+  `ctl play --user-agent=... --referrer=... --header="Name: value"`.
+  Headers cover the initial fetch; HLS segment requests made by `hlsdemux`'s
+  internal fetchers are not covered (see `dt-cast` below).
+- **HDR media encoding (`-hdr`, experimental).** Media playback can encode
+  10-bit HEVC Main10 (P010 input, BT.2020/PQ) with NVENC. Screen capture
+  stays SDR. SETUP HDR-mode negotiation is not implemented yet, so treat this
+  as opt-in and unverified against a receiver.
+- **`dt-cast` (`extras/dt-cast`).** An mpv-shaped shim for players such as
+  [IPTVnator](https://github.com/4gray/iptvnator): it speaks mpv's CLI and
+  JSON IPC (`loadfile`, `quit`, pause), runs a header-injecting loopback
+  proxy (including HLS playlist rewriting, since `hlsdemux`'s fragment
+  fetchers inherit no headers), handles raw chunked MPEG-TS, and resolves
+  watch pages (YouTube, Vimeo, Twitch, ...) through `yt-dlp` first. Point
+  IPTVnator's custom MPV path at it — or run `dt-cast <url>` directly — and
+  playback goes to the TV with no window and no screen capture.
+- **URL casting plumbing.** `scripts/doubletake-cast` (URL/file/clipboard to
+  `ctl play`, with a foreground fallback), the loopback cast endpoint
+  `cmd/doubletake-cast-server` (`POST /cast`, `GET /health`), a systemd user
+  unit, and a desktop entry. See [casting from a URL](docs/cast-url.md),
+  including the Stremio workflow. Note a Stremio *addon* cannot do this —
+  addons only supply stream URLs; the copy-link/endpoint route is the hook.
+- **GNOME Shell indicator (`gnome-extension/`).** Top-bar control over
+  `doubletake ctl`: device list with live stream details, per-device volume
+  sliders, mute, PIN/password entry, cast-from-clipboard, and file logging
+  at `~/.local/state/doubletake/systray.log` (verbose behind the menu's
+  Debug logging toggle).
+- **Buffering behaviour.** Media casts bypass the screen-capture relay, so
+  upstream stalls freeze and resume without killing the stream; a stall on
+  the TV-facing socket longer than the 2 s write deadline does end it.
+  Screen mirroring detaches a receiver whose queue exceeds its playout lead.
+
+## Tested devices
+
+Development and verification for this fork (upstream's broader list is in
+[compatibility notes](docs/compatibility.md)):
+
+| Role | Device | Notes |
+| --- | --- | --- |
+| Receiver (primary) | LG 55UQ75006LG webOS TV, AirTunes 377.40.x | Screen mirror to 4K60, media playback, credential (PIN) pairing, volume. The receiver that motivated the NTP fallback. `-extend` implemented; live extended-desktop check pending. |
+| Receiver (discovered) | MacBook Pro (Mac14,9) | Seen in mDNS discovery; not cast-verified in this fork. |
+| Receiver (discovered) | Mac (Mac16,12) | Seen in mDNS discovery; not cast-verified in this fork. |
+| Host | Fedora 45, GNOME 51.1 (Wayland), XDG portal 51 / mutter 51 | Screen capture via ScreenCast portal; virtual-monitor source type advertised (`AvailableSourceTypes=7`). |
+| GPU | NVIDIA RTX 4070 Ti SUPER, driver 620.85.02 | NVENC HEVC/H.264 (`nvh265enc`/`nvh264enc`); aarch64/VA-API paths untested. |
+| Display | Acer XB271HU, 2560x1440 @ 165 Hz | Source for the 4K-upscale and letterbox tests. |
+
+Stremio 1.3.1 (Flatpak, Node/Electron build with bundled libmpv) and IPTVnator
+were used as clients for the casting workflow; doubletake itself was exercised
+only as the sender.
+
+
 ## Install
 
 ### Linux
@@ -166,6 +246,13 @@ Common options:
 | `-bitrate KBPS` | Fixed bitrate; default `0` enables adaptation |
 | `-hwaccel METHOD` | `auto`, `nvenc`, `vaapi`, `v4l2`, `openh264`, or `none` |
 | `-video-codec CODEC` | `auto`, `h264`, or `hevc` |
+| `-timing MODE` | `auto` (PTP with NTP fallback) or `ntp` (skip PTP) |
+| `-capture-backend MODE` | `auto`, `gl`, or `system` (Wayland GPU pipeline) |
+| `-extend` | Mirror a fresh virtual monitor (extended desktop) |
+| `-hdr` | 10-bit Main10 HDR for media playback (experimental) |
+| `-media-user-agent UA` | User-Agent for HTTP media sources |
+| `-media-referrer URL` | Referer for HTTP media sources |
+| `-media-header "Name: value"` | Extra HTTP header for media sources (repeatable) |
 | `-audio-source SOURCE` | `monitor` (default) or selectable `output` |
 | `-no-audio` | Disable audio |
 | `-no-video` | Stream audio only to a receiver with a supported audio endpoint |
@@ -197,6 +284,13 @@ display if you omit the target. Use `doubletake ctl disconnect TARGET` to stop e
 `scripts/doubletake-cast` wraps this for URLs from other apps (clipboard,
 "Open with", a loopback HTTP endpoint); see
 [casting from a URL](docs/cast-url.md), including the Stremio workflow.
+
+For header-gated feeds and players that launch `mpv` (for example IPTVnator),
+point them at `extras/dt-cast`: it impersonates mpv (including its IPC socket),
+injects the headers the player was given through a loopback proxy, rewrites HLS
+playlists so segments are covered too, handles raw chunked MPEG-TS, and resolves
+watch pages through `yt-dlp`. See the module docstring at the top of
+`extras/dt-cast` for arguments and environment variables.
 
 ## Multiple receivers
 
