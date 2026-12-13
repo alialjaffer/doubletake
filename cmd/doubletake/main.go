@@ -625,6 +625,7 @@ func main() {
 		MediaHeaders:   mediaHeaders,
 		VirtualMonitor: *extend,
 		HDR:            *hdr,
+		HDRAccepted:    info.SupportsHDRMain10(),
 		CaptureBackend: *captureBackend,
 		HWAccel:        *hwaccel,
 		VideoCodec:     airplay.VideoCodec(*videoCodec),

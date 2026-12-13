@@ -1905,7 +1905,7 @@ func TestScreencastSourceTypes(t *testing.T) {
 func TestHEVCEncoderHDRSelection(t *testing.T) {
 	allElements := func(string) bool { return true }
 
-	media := CaptureConfig{HDR: true, MediaSource: "https://example.com/movie.mkv"}
+	media := CaptureConfig{HDR: true, HDRAccepted: true, MediaSource: "https://example.com/movie.mkv"}
 	result, err := selectGstHEVCEncoder(media, allElements, false, "auto", 20000, 30)
 	if err != nil {
 		t.Fatal(err)
@@ -1927,6 +1927,15 @@ func TestHEVCEncoderHDRSelection(t *testing.T) {
 	if screen.rawFormat != "NV12" || screen.colorimetryCaps() != captureColorimetry {
 		t.Fatalf("screen selection = format %q colorimetry %q, want NV12 BT.709",
 			screen.rawFormat, screen.colorimetryCaps())
+	}
+
+	// HDR requested but the receiver advertised no Main10 mode: SDR encoder.
+	unaccepted, err := selectGstHEVCEncoder(CaptureConfig{HDR: true, MediaSource: "https://example.com/movie.mkv"}, allElements, false, "auto", 20000, 30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if unaccepted.rawFormat != "NV12" {
+		t.Fatalf("HDR without receiver support = %q, want NV12 SDR", unaccepted.rawFormat)
 	}
 
 	// Without the flag, media stays SDR.

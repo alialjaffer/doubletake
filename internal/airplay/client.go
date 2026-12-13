@@ -206,6 +206,47 @@ type DisplayInfo struct {
 	HDRSupportedModes []DisplayHDRInfo `plist:"HDRSupportedModes"`
 }
 
+// SupportsHDRMain10 reports whether any advertised display HDR mode accepts
+// 10-bit HEVC (Main10) samples. Codec strings are ISO BMFF sample entries
+// ("hvc1.<profile>.<compat>.<tier>.<level>..."); the first field packs
+// profile_space | tier | profile_idc, and Main10 is profile_idc 2. Receivers
+// that omit HDR modes entirely simply never satisfy this, so callers fall
+// back to SDR encoding.
+func (i *ReceiverInfo) SupportsHDRMain10() bool {
+	if i == nil {
+		return false
+	}
+	for _, display := range i.Displays {
+		if displayHDRModeMain10(display.HDRInfo) {
+			return true
+		}
+		for _, mode := range display.HDRSupportedModes {
+			if displayHDRModeMain10(mode) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func displayHDRModeMain10(mode DisplayHDRInfo) bool {
+	for _, codecString := range mode.CodecStrings {
+		if isMain10CodecString(codecString) {
+			return true
+		}
+	}
+	return false
+}
+
+func isMain10CodecString(codecString string) bool {
+	parts := strings.Split(codecString, ".")
+	if len(parts) < 2 || (parts[0] != "hvc1" && parts[0] != "hev1") {
+		return false
+	}
+	profile, err := strconv.Atoi(parts[1])
+	return err == nil && profile&0x1F == 2
+}
+
 // DisplayHDRInfo contains the codec sample entries accepted by one advertised
 // display mode. A codec string begins with its ISO BMFF sample-entry fourcc.
 type DisplayHDRInfo struct {

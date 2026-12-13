@@ -33,9 +33,14 @@ type CaptureConfig struct {
 
 	// HDR requests the 10-bit Main10 HEVC encoder with BT.2020/PQ
 	// colorimetry. Media playback only: screen capture is SDR, so this is
-	// ignored there. The receiver must also accept Main10 samples; SETUP
-	// HDR-mode negotiation is not implemented, so this is opt-in.
+	// ignored there. Requires HDRAccepted (the receiver advertises a Main10
+	// HDR mode); without it the SDR encoder is selected instead.
 	HDR bool
+
+	// HDRAccepted records that the receiver advertised an HDR display mode
+	// accepting Main10 samples (ReceiverInfo.SupportsHDRMain10). Callers set
+	// it from the connected receiver's /info; it is never set optimistically.
+	HDRAccepted bool
 
 	// MediaUserAgent, MediaReferrer and MediaHeaders (each "Name: value")
 	// are sent on HTTP requests for a media source. Many IPTV providers
@@ -2519,8 +2524,9 @@ func selectGstHEVCEncoder(cfg CaptureConfig, hasElement func(string) bool, annou
 		if hwaccel != "auto" && hwaccel != candidate.method {
 			continue
 		}
-		if candidate.result.colorimetry != "" && !(cfg.HDR && cfg.MediaSource != "") {
-			// The HDR candidate is opt-in and media-only.
+		if candidate.result.colorimetry != "" && !(cfg.HDR && cfg.MediaSource != "" && cfg.HDRAccepted) {
+			// The HDR candidate is opt-in, media-only, and gated on the
+			// receiver advertising a Main10 HDR mode.
 			continue
 		}
 		if hasElement(candidate.element) {

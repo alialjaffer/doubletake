@@ -103,3 +103,42 @@ func TestSessionPeerHostPreservesUDPFamilyAndZone(t *testing.T) {
 		t.Fatalf("resolved %v, want IPv6 fe80::1%%eth0 port 6001", addr)
 	}
 }
+
+func TestSupportsHDRMain10(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		info *ReceiverInfo
+		want bool
+	}{
+		{"nil receiver", nil, false},
+		{"no HDR modes", &ReceiverInfo{}, false},
+		{"Main10 in supported modes", &ReceiverInfo{Displays: []DisplayInfo{{
+			HDRSupportedModes: []DisplayHDRInfo{{HDRMode: "HDR10", CodecStrings: []string{"hvc1.2.4.L150.B0"}}},
+		}}}, true},
+		{"Main10 in HDRInfo", &ReceiverInfo{Displays: []DisplayInfo{{
+			HDRInfo: DisplayHDRInfo{HDRMode: "HDR10", CodecStrings: []string{"hev1.2.4.L123.B0"}},
+		}}}, true},
+		{"Main profile only is SDR", &ReceiverInfo{Displays: []DisplayInfo{{
+			HDRSupportedModes: []DisplayHDRInfo{{HDRMode: "SDR", CodecStrings: []string{"hvc1.1.6.L93.B0"}}},
+		}}}, false},
+		{"Main444 is not Main10", &ReceiverInfo{Displays: []DisplayInfo{{
+			HDRSupportedModes: []DisplayHDRInfo{{HDRMode: "HDR", CodecStrings: []string{"hvc1.4.10.L120.B0"}}},
+		}}}, false},
+		{"tier bit does not fake profile 2", &ReceiverInfo{Displays: []DisplayInfo{{
+			HDRSupportedModes: []DisplayHDRInfo{{HDRMode: "HDR", CodecStrings: []string{"hvc1.33.4.L150.B0"}}},
+		}}}, false},
+		{"non-HEVC entries ignored", &ReceiverInfo{Displays: []DisplayInfo{{
+			HDRSupportedModes: []DisplayHDRInfo{{HDRMode: "HDR", CodecStrings: []string{"avc1.640028", "hvc1.2.4.L150.B0"}}},
+		}}}, true},
+		{"second display can carry it", &ReceiverInfo{Displays: []DisplayInfo{
+			{WidthPixels: 1920},
+			{HDRSupportedModes: []DisplayHDRInfo{{HDRMode: "HLG", CodecStrings: []string{"hvc1.2.4.L120.B0"}}}},
+		}}, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if got := test.info.SupportsHDRMain10(); got != test.want {
+				t.Fatalf("SupportsHDRMain10() = %t, want %t", got, test.want)
+			}
+		})
+	}
+}

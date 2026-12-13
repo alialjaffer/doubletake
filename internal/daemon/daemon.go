@@ -1455,6 +1455,7 @@ func (d *Daemon) connectAndStream(ctx context.Context, entry *activeStream, targ
 			FPS: d.cfg.FPS, Bitrate: d.cfg.Bitrate, HWAccel: d.cfg.HWAccel,
 			CaptureBackend: d.cfg.CaptureBackend,
 			HDR:            d.cfg.HDR,
+			HDRAccepted:    info.SupportsHDRMain10(),
 			MediaUserAgent: entry.mediaUserAgent, MediaReferrer: entry.mediaReferrer,
 			MediaHeaders: entry.mediaHeaders,
 			VideoCodec:   d.cfg.VideoCodec, MediaSource: entry.mediaSource,
