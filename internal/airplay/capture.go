@@ -31,6 +31,15 @@ type CaptureConfig struct {
 	VideoCodec  VideoCodec // empty/h264, auto (resolved before Start), or hevc
 	MediaSource string     // local media path, HTTP(S) URL, or "-" for stdin; empty selects the desktop
 
+	// MediaUserAgent, MediaReferrer and MediaHeaders (each "Name: value")
+	// are sent on HTTP requests for a media source. Many IPTV providers
+	// reject requests without their expected User-Agent. Headers apply to
+	// the initial source fetch; HLS segment requests made by hlsdemux's own
+	// internal fetchers are not covered (see dt-cast for that case).
+	MediaUserAgent string
+	MediaReferrer  string
+	MediaHeaders   []string
+
 	// CaptureBackend selects the Wayland capture pipeline: "auto" or empty
 	// prefers the GPU (GL) scaling plan when it can be built, "gl" requires
 	// it, and "system" keeps conversion and scaling on the CPU.

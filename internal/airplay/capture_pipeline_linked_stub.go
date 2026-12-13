@@ -18,7 +18,7 @@ func probeGstPipeline(context.Context, []string) error { return errGStreamerUnav
 func launchGStreamerPipeline(context.Context, []string, encoderResult, *os.File) (*runningGStreamerPipeline, error) {
 	return nil, errGStreamerUnavailable
 }
-func launchLinkedMediaGraph(context.Context, string, encoderResult, []string, []string) (*runningGStreamerPipeline, io.ReadCloser, error) {
+func launchLinkedMediaGraph(context.Context, string, encoderResult, []string, []string, mediaHTTPHeaders) (*runningGStreamerPipeline, io.ReadCloser, error) {
 	return nil, nil, errGStreamerUnavailable
 }
 

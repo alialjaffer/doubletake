@@ -75,6 +75,54 @@ def log(*args):
 
 
 # --------------------------------------------------------------------------
+# Page-URL resolution (YouTube & friends)
+#
+# playbin cannot parse a watch page, so hosts that serve pages instead of
+# media are resolved through yt-dlp first. The result is a direct (usually
+# signed) media URL, which then flows through the same proxy/cast path.
+
+RESOLVE_HOSTS = (
+    "youtube.com", "youtu.be", "music.youtube.com", "youtube-nocookie.com",
+    "vimeo.com", "player.vimeo.com", "twitch.tv", "www.twitch.tv",
+    "dailymotion.com", "dai.ly", "tiktok.com", "instagram.com",
+    "facebook.com", "fb.watch", "x.com", "twitter.com",
+)
+
+
+def needs_resolution(url):
+    if os.environ.get("DT_CAST_RESOLVE") == "1":
+        return True
+    try:
+        host = (urllib.parse.urlparse(url).hostname or "").lower()
+    except ValueError:
+        return False
+    return any(host == h or host.endswith("." + h) for h in RESOLVE_HOSTS)
+
+
+def resolve_with_ytdlp(url):
+    binary = shutil.which("yt-dlp")
+    if not binary:
+        log("yt-dlp not found on PATH; casting the page URL directly (will fail)")
+        return None
+    fmt = os.environ.get("DT_CAST_YT_FORMAT", "best")
+    log("resolving page URL with yt-dlp (format", fmt + ")")
+    try:
+        proc = subprocess.run(
+            [binary, "-g", "-f", fmt, "--no-playlist", url],
+            capture_output=True, text=True, timeout=90)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        log("yt-dlp failed:", exc)
+        return None
+    for line in (proc.stdout or "").splitlines():
+        line = line.strip()
+        if line.startswith(("http://", "https://")):
+            return line
+    if proc.stderr:
+        log("yt-dlp:", proc.stderr.strip().splitlines()[-1][:200] if proc.stderr.strip() else "")
+    return None
+
+
+# --------------------------------------------------------------------------
 # Doubletake control
 
 
@@ -138,7 +186,7 @@ VALUE_OPTS = {
 
 def parse_args(argv):
     """Return (options dict, url or None). Unknown flags are ignored."""
-    opts = {"headers": {}, "ipc": None, "title": "", "start": None}
+    opts = {"headers": {}, "ipc": None, "title": "", "start": None, "resolve": False}
     url = None
     i = 0
     positional_only = False
@@ -149,6 +197,10 @@ def parse_args(argv):
             break
         if arg == "--":
             positional_only = True
+            i += 1
+            continue
+        if arg == "--resolve":
+            opts["resolve"] = True
             i += 1
             continue
         if arg in ("--version", "-V"):
@@ -392,6 +444,7 @@ class Proxy:
 
 class Cast:
     def __init__(self, opts):
+        self.force_resolve = bool(opts.get("resolve"))
         self.proxy = Proxy(opts["headers"])
         self.url = None
         self.started_at = None
@@ -403,6 +456,10 @@ class Cast:
         with self.lock:
             if headers:
                 self.proxy.headers.update(headers)
+            if self.force_resolve or needs_resolution(url):
+                resolved = resolve_with_ytdlp(url)
+                if resolved:
+                    url = resolved
             cast_stop()
             local = self.proxy.local_url(url)
             if cast_start(local):

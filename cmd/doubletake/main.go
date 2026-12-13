@@ -102,6 +102,16 @@ func parseVideoTarget(value string) (videoTarget, error) {
 	return target, nil
 }
 
+// stringsFlag accumulates a repeatable string flag (e.g. -media-header).
+type stringsFlag []string
+
+func (s *stringsFlag) String() string { return strings.Join(*s, ",") }
+
+func (s *stringsFlag) Set(value string) error {
+	*s = append(*s, value)
+	return nil
+}
+
 func main() {
 	if len(os.Args) > 1 && os.Args[1] == "ctl" {
 		os.Exit(daemoncli.Run("doubletake ctl", os.Args[2:]))
@@ -141,6 +151,10 @@ func main() {
 	noVideo := flag.Bool("no-video", false, "Stream audio only to a receiver with a supported audio endpoint")
 	portRange := flag.String("port-range", "", "Local UDP port range for receiver timing/audio (e.g. \"60000-60010\"); empty = OS ephemeral. Needs at least 3 ports.")
 	timing := flag.String("timing", "auto", "Mirroring clock: auto (PTP when advertised, falling back to NTP) or ntp")
+	mediaUserAgent := flag.String("media-user-agent", "", "User-Agent for HTTP media sources (-video-source)")
+	mediaReferrer := flag.String("media-referrer", "", "Referer for HTTP media sources (-video-source)")
+	mediaHeaders := stringsFlag{}
+	flag.Var(&mediaHeaders, "media-header", "Extra HTTP header \"Name: value\" for HTTP media sources (repeatable)")
 	debug := flag.Bool("debug", false, "Enable verbose debug logging")
 	daemonize := flag.Bool("daemonize", false, "Run as background daemon with Unix socket control interface")
 	socketPath := flag.String("socket", daemon.DefaultSocketPath(), "Unix socket path for daemon control interface")
@@ -604,6 +618,9 @@ func main() {
 	captureCfg := airplay.CaptureConfig{
 		FPS:            *fps,
 		Bitrate:        *bitrate,
+		MediaUserAgent: *mediaUserAgent,
+		MediaReferrer:  *mediaReferrer,
+		MediaHeaders:   mediaHeaders,
 		CaptureBackend: *captureBackend,
 		HWAccel:        *hwaccel,
 		VideoCodec:     airplay.VideoCodec(*videoCodec),

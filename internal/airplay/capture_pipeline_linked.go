@@ -21,7 +21,44 @@ typedef struct {
 	GstAppSink *sink;
 	GstAppSink *audio_sink;
 	GstBus *bus;
+	// HTTP headers applied to sources playbin/uridecodebin create. Kept for
+	// the pipeline's lifetime: source-setup fires lazily as sources appear.
+	gchar *http_user_agent;
+	gchar *http_extra_headers;
 } DTGstPipeline;
+
+// Applies the configured HTTP headers to a source element playbin created.
+// Playbin (and uridecodebin) emit source-setup for each source they make, which
+// is the only point where a caller can configure souphttpsrc afterwards.
+static void dt_gst_source_setup(GstElement *element, GstElement *source, gpointer data) {
+	DTGstPipeline *pipeline = (DTGstPipeline *)data;
+	(void)element;
+	if (source == NULL || pipeline == NULL) return;
+	GObjectClass *klass = G_OBJECT_GET_CLASS(source);
+	if (pipeline->http_user_agent != NULL &&
+	    g_object_class_find_property(klass, "user-agent") != NULL) {
+		g_object_set(source, "user-agent", pipeline->http_user_agent, NULL);
+	}
+	if (pipeline->http_extra_headers != NULL &&
+	    g_object_class_find_property(klass, "extra-headers") != NULL) {
+		GstStructure *headers = gst_structure_new_empty("headers");
+		gchar **lines = g_strsplit(pipeline->http_extra_headers, "\n", -1);
+		for (gint i = 0; lines != NULL && lines[i] != NULL; i++) {
+			gchar *line = g_strstrip(lines[i]);
+			if (*line == '\0') continue;
+			gchar *colon = strchr(line, ':');
+			if (colon == NULL) continue;
+			*colon = '\0';
+			gchar *name = g_strstrip(line);
+			gchar *value = g_strstrip(colon + 1);
+			if (*name != '\0')
+				gst_structure_set(headers, name, G_TYPE_STRING, value, NULL);
+		}
+		g_strfreev(lines);
+		g_object_set(source, "extra-headers", headers, NULL);
+		gst_structure_free(headers);
+	}
+}
 
 static void dt_set_error(char **out, const char *message) {
 	if (out != NULL) {
@@ -88,7 +125,8 @@ static GstAppSink *dt_find_sink(GstElement *bin, const char *name) {
 	return GST_APP_SINK(sink);
 }
 
-static DTGstPipeline *dt_gst_pipeline_new(char **argv, gboolean playback, gboolean output, char **error_out) {
+static DTGstPipeline *dt_gst_pipeline_new(char **argv, gboolean playback, gboolean output,
+	const gchar *http_user_agent, const gchar *http_extra_headers, char **error_out) {
 	GError *error = NULL;
 	GstElement *pipeline = gst_parse_launchv((const gchar **)argv, &error);
 	if (pipeline == NULL || error != NULL || !GST_IS_BIN(pipeline)) {
@@ -117,6 +155,14 @@ static DTGstPipeline *dt_gst_pipeline_new(char **argv, gboolean playback, gboole
 		dt_set_error(error_out, "GStreamer graph is missing an appsink");
 		dt_gst_pipeline_free(result);
 		return NULL;
+	}
+	result->http_user_agent = g_strdup(http_user_agent);
+	result->http_extra_headers = g_strdup(http_extra_headers);
+	if (result->http_user_agent != NULL || result->http_extra_headers != NULL) {
+		// Playbin and uridecodebin both expose source-setup; connecting on the
+		// top element covers the source whichever one creates it.
+		g_signal_connect(pipeline, "source-setup",
+			G_CALLBACK(dt_gst_source_setup), result);
 	}
 	result->bus = gst_element_get_bus(pipeline);
 	if (gst_element_set_state(pipeline, GST_STATE_PLAYING) == GST_STATE_CHANGE_FAILURE) {
@@ -280,6 +326,8 @@ static void dt_gst_pipeline_stop(DTGstPipeline *p) {
 
 static void dt_gst_pipeline_free(DTGstPipeline *p) {
 	if (p == NULL) return;
+	g_free(p->http_user_agent);
+	g_free(p->http_extra_headers);
 	dt_gst_pipeline_stop(p);
 	if (p->bus != NULL) gst_object_unref(p->bus);
 	if (p->sink != NULL) gst_object_unref(p->sink);
@@ -393,7 +441,7 @@ var initializeGStreamer = sync.OnceValue(func() error {
 	return cError(C.dt_gst_init())
 })
 
-func openLinkedGStreamerGraph(args []string, playback, output bool) (*C.DTGstPipeline, error) {
+func openLinkedGStreamerGraph(args []string, playback, output bool, headers mediaHTTPHeaders) (*C.DTGstPipeline, error) {
 	if err := initializeGStreamer(); err != nil {
 		return nil, err
 	}
@@ -410,7 +458,12 @@ func openLinkedGStreamerGraph(args []string, playback, output bool) (*C.DTGstPip
 		outputFlag = 1
 	}
 	var message *C.char
-	handle := C.dt_gst_pipeline_new((**C.char)(unsafe.Pointer(&cArgs[0])), playbackFlag, outputFlag, &message)
+	cUserAgent := C.CString(headers.UserAgent)
+	defer C.free(unsafe.Pointer(cUserAgent))
+	cExtra := C.CString(headers.extraString())
+	defer C.free(unsafe.Pointer(cExtra))
+	handle := C.dt_gst_pipeline_new((**C.char)(unsafe.Pointer(&cArgs[0])), playbackFlag, outputFlag,
+		cUserAgent, cExtra, &message)
 	if handle == nil {
 		return nil, cError(message)
 	}
@@ -418,7 +471,7 @@ func openLinkedGStreamerGraph(args []string, playback, output bool) (*C.DTGstPip
 }
 
 func probeGstPipeline(ctx context.Context, args []string) error {
-	handle, err := openLinkedGStreamerGraph(args, false, false)
+	handle, err := openLinkedGStreamerGraph(args, false, false, mediaHTTPHeaders{})
 	if err != nil {
 		return fmt.Errorf("start GStreamer source probe: %w", err)
 	}
@@ -441,7 +494,7 @@ func startLinkedGraph(ctx context.Context, handle *C.DTGstPipeline, encoder stri
 	return &runningGStreamerPipeline{stdout: reader, waitResult: p.wait, runtime: p}, pcm
 }
 
-func launchLinkedMediaGraph(ctx context.Context, uri string, encoder encoderResult, videoArgs, audioArgs []string) (*runningGStreamerPipeline, io.ReadCloser, error) {
+func launchLinkedMediaGraph(ctx context.Context, uri string, encoder encoderResult, videoArgs, audioArgs []string, headers mediaHTTPHeaders) (*runningGStreamerPipeline, io.ReadCloser, error) {
 	video, err := linkedPipelineArguments(videoArgs, encoder.name)
 	if err != nil {
 		return nil, nil, err
@@ -450,7 +503,7 @@ func launchLinkedMediaGraph(ctx context.Context, uri string, encoder encoderResu
 	if err != nil {
 		return nil, nil, err
 	}
-	handle, err := openLinkedGStreamerGraph(mediaGraphArgs(uri, video, audio), true, true)
+	handle, err := openLinkedGStreamerGraph(mediaGraphArgs(uri, video, audio), true, true, headers)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -623,7 +676,7 @@ func launchGStreamerPipeline(ctx context.Context, args []string, encoder encoder
 			return nil, err
 		}
 	}
-	handle, err := openLinkedGStreamerGraph(linked, false, true)
+	handle, err := openLinkedGStreamerGraph(linked, false, true, mediaHTTPHeaders{})
 	if err != nil {
 		if cleanup != nil {
 			cleanup()
@@ -639,7 +692,7 @@ func launchAudioPipeline(ctx context.Context, args []string, native bool) (*runn
 	if err != nil {
 		return nil, err
 	}
-	handle, err := openLinkedGStreamerGraph(linked, false, true)
+	handle, err := openLinkedGStreamerGraph(linked, false, true, mediaHTTPHeaders{})
 	if err != nil {
 		return nil, err
 	}

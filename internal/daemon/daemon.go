@@ -49,9 +49,14 @@ type Request struct {
 	// applies even if the device at Target names itself differently, and such
 	// a device is refused. Without it, the ID discovery advertised for Target
 	// is used.
-	DeviceID    string   `json:"device_id,omitempty"`
-	MediaSource string   `json:"media_source,omitempty"`
-	VolumeDB    *float64 `json:"volume_db,omitempty"`
+	DeviceID    string `json:"device_id,omitempty"`
+	MediaSource string `json:"media_source,omitempty"`
+	// HTTP headers for a media source (play requests). ExtraHeaders entries
+	// are "Name: value" pairs; Referer is sent first when set.
+	UserAgent    string   `json:"user_agent,omitempty"`
+	Referrer     string   `json:"referrer,omitempty"`
+	ExtraHeaders []string `json:"extra_headers,omitempty"`
+	VolumeDB     *float64 `json:"volume_db,omitempty"`
 }
 
 // StreamInfo describes one active or connecting destination.
@@ -280,6 +285,9 @@ type activeStream struct {
 	session        *airplay.MirrorSession
 	audioOnly      *airplay.AudioOnlySession
 	mediaSource    string
+	mediaUserAgent string
+	mediaReferrer  string
+	mediaHeaders   []string
 	mediaCapture   *airplay.ScreenCapture
 	client         *airplay.AirPlayClient
 	sink           *airplay.BroadcastSink // fan-out video sink (nil when no broadcast)
@@ -978,11 +986,14 @@ func (d *Daemon) handleConnect(req Request) Response {
 	// can always cancel the connection goroutine.
 	connCtx, cancel := context.WithCancel(context.Background())
 	entry := &activeStream{
-		deviceIP:     target,
-		mediaSource:  req.MediaSource,
-		state:        StateConnecting,
-		cancelFn:     cancel,
-		credentialCh: make(chan string, 1),
+		deviceIP:       target,
+		mediaSource:    req.MediaSource,
+		mediaUserAgent: req.UserAgent,
+		mediaReferrer:  req.Referrer,
+		mediaHeaders:   req.ExtraHeaders,
+		state:          StateConnecting,
+		cancelFn:       cancel,
+		credentialCh:   make(chan string, 1),
 	}
 	d.clearLastErrorForTargetLocked(target)
 	d.streams[target] = entry
@@ -1441,7 +1452,9 @@ func (d *Daemon) connectAndStream(ctx context.Context, entry *activeStream, targ
 		capturePreparation, err = airplay.PrepareCapture(ctx, airplay.CaptureConfig{
 			FPS: d.cfg.FPS, Bitrate: d.cfg.Bitrate, HWAccel: d.cfg.HWAccel,
 			CaptureBackend: d.cfg.CaptureBackend,
-			VideoCodec:     d.cfg.VideoCodec, MediaSource: entry.mediaSource,
+			MediaUserAgent: entry.mediaUserAgent, MediaReferrer: entry.mediaReferrer,
+			MediaHeaders: entry.mediaHeaders,
+			VideoCodec:   d.cfg.VideoCodec, MediaSource: entry.mediaSource,
 		})
 	}
 	if err != nil {

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
 
 	"doubletake/internal/airplay"
 	"doubletake/internal/daemon"
@@ -63,20 +64,37 @@ func Run(name string, argv []string) int {
 		}
 		resp, err = client.Connect(target, 0, pin)
 	case "play":
-		if len(args) < 2 || len(args) > 3 {
-			fmt.Fprintf(os.Stderr, "Usage: %s play SOURCE [target]\n", name)
+		// --user-agent=X, --referrer=X and --header="Name: value" (repeatable)
+		// may appear anywhere after "play"; the remaining positionals are
+		// SOURCE [target].
+		var userAgent, referrer string
+		var extraHeaders, positional []string
+		for _, arg := range args[1:] {
+			switch {
+			case strings.HasPrefix(arg, "--user-agent="):
+				userAgent = strings.TrimPrefix(arg, "--user-agent=")
+			case strings.HasPrefix(arg, "--referrer="):
+				referrer = strings.TrimPrefix(arg, "--referrer=")
+			case strings.HasPrefix(arg, "--header="):
+				extraHeaders = append(extraHeaders, strings.TrimPrefix(arg, "--header="))
+			default:
+				positional = append(positional, arg)
+			}
+		}
+		if len(positional) < 1 || len(positional) > 2 {
+			fmt.Fprintf(os.Stderr, "Usage: %s play [--user-agent=UA] [--referrer=R] [--header=\"Name: value\"] SOURCE [target]\n", name)
 			return 1
 		}
-		source, resolveErr := airplay.ResolveMediaSource(args[1])
+		source, resolveErr := airplay.ResolveMediaSource(positional[0])
 		if resolveErr != nil {
 			err = resolveErr
 			break
 		}
 		target := ""
-		if len(args) == 3 {
-			target = args[2]
+		if len(positional) == 2 {
+			target = positional[1]
 		}
-		resp, err = client.Play(source, target)
+		resp, err = client.PlayWithHeaders(source, target, userAgent, referrer, extraHeaders)
 	case "pin":
 		if len(args) < 2 {
 			fmt.Fprintf(os.Stderr, "Usage: %s pin <PIN-or-password>\n", name)

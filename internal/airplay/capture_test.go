@@ -1850,3 +1850,23 @@ func TestGLWaylandPipelineWithoutCanvasUsesSystemMemory(t *testing.T) {
 		t.Fatalf("canvas-less capture must keep the CPU staging path: %s", got)
 	}
 }
+
+func TestMediaHTTPHeadersFromConfig(t *testing.T) {
+	headers := mediaHTTPHeadersFromConfig(CaptureConfig{
+		MediaUserAgent: "TestAgent/1.0",
+		MediaReferrer:  "https://example.com/watch",
+		MediaHeaders:   []string{"X-Custom: yes", "not a header", "Origin: https://example.com"},
+	})
+	if headers.UserAgent != "TestAgent/1.0" {
+		t.Fatalf("user agent = %q", headers.UserAgent)
+	}
+	want := "Referer: https://example.com/watch\nX-Custom: yes\nOrigin: https://example.com"
+	if got := headers.extraString(); got != want {
+		t.Fatalf("extra headers = %q, want %q", got, want)
+	}
+
+	empty := mediaHTTPHeadersFromConfig(CaptureConfig{})
+	if empty.UserAgent != "" || empty.extraString() != "" {
+		t.Fatalf("empty config produced headers: %+v", empty)
+	}
+}

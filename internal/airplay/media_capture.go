@@ -231,6 +231,31 @@ func playbackSinkProperty(name string, args []string) string {
 	return name + "=" + strings.Join(args, " ")
 }
 
+// mediaHTTPHeaders carries HTTP request headers for a media source into the
+// linked pipeline, where C applies them to sources playbin creates (see
+// dt_gst_source_setup). The Referer entry comes first when configured.
+type mediaHTTPHeaders struct {
+	UserAgent string
+	extra     []string // "Name: value" lines for souphttpsrc's extra-headers
+}
+
+func (h mediaHTTPHeaders) extraString() string {
+	return strings.Join(h.extra, "\n")
+}
+
+func mediaHTTPHeadersFromConfig(cfg CaptureConfig) mediaHTTPHeaders {
+	headers := mediaHTTPHeaders{UserAgent: cfg.MediaUserAgent}
+	if cfg.MediaReferrer != "" {
+		headers.extra = append(headers.extra, "Referer: "+cfg.MediaReferrer)
+	}
+	for _, entry := range cfg.MediaHeaders {
+		if strings.Contains(entry, ":") {
+			headers.extra = append(headers.extra, entry)
+		}
+	}
+	return headers
+}
+
 func launchMediaAV(ctx context.Context, cfg CaptureConfig, encoder encoderResult, fps int, timeline *mediaPlaybackTimeline, session *MirrorSession) (*runningGStreamerPipeline, *mediaAudioPlayback, error) {
 	codec := session.AudioCodec()
 	audioCapture := &AudioCapture{codec: codec, finite: true}
@@ -250,7 +275,7 @@ func launchMediaAV(ctx context.Context, cfg CaptureConfig, encoder encoderResult
 	audioArgs := appendTimestampedPCMOutput(appendPCMConversion([]string{"queue"}, true), spf)
 	// playbin manages the optional audio pad and signals EOS for all tracks,
 	// including files with no audio or whose tracks end at different times.
-	pipeline, pcm, err := launchLinkedMediaGraph(ctx, uri, encoder, videoArgs, audioArgs)
+	pipeline, pcm, err := launchLinkedMediaGraph(ctx, uri, encoder, videoArgs, audioArgs, mediaHTTPHeadersFromConfig(cfg))
 	if err != nil {
 		if audioCapture.eld != nil {
 			audioCapture.eld.Close()

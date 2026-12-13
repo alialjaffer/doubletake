@@ -46,7 +46,20 @@ func (c *Client) Connect(target string, port int, pin string) (*daemon.Response,
 
 // Play streams a local file or HTTP(S) URL to the specified target or first free display.
 func (c *Client) Play(source, target string) (*daemon.Response, error) {
-	return c.send(daemon.Request{Cmd: "play", MediaSource: source, Target: target})
+	return c.PlayWithHeaders(source, target, "", "", nil)
+}
+
+// PlayWithHeaders casts a media source, sending the given HTTP headers on
+// requests for it (user agent, referrer, and extra "Name: value" pairs).
+func (c *Client) PlayWithHeaders(source, target, userAgent, referrer string, extraHeaders []string) (*daemon.Response, error) {
+	return c.send(daemon.Request{
+		Cmd:          "play",
+		MediaSource:  source,
+		Target:       target,
+		UserAgent:    userAgent,
+		Referrer:     referrer,
+		ExtraHeaders: extraHeaders,
+	})
 }
 
 // Volume reads the receiver volume or sets it when db is supplied.

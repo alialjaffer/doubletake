@@ -1,0 +1,422 @@
+# doubletake handover
+
+State of the local doubletake setup: what works, what was measured, what broke,
+and what to build next.
+
+Last updated: 2026-12-12.
+
+Hardware / environment:
+
+- Host: Fedora, GNOME Shell 51.1 on Wayland, NVIDIA GPU (NVENC HEVC/H.264).
+- Display: Acer XB271HU, 2560x1440 @ 165 Hz (DP-2).
+- Receiver: LG 55UQ75006LG ("[LG] webOS TV UQ75006LG"), 192.168.8.182, 4K panel.
+- Upstream: https://github.com/omarroth/doubletake (GPL, v0.7.0)
+- Private fork: https://github.com/alialjaffer/doubletake (`origin` in `~/doubletake`)
+
+---
+
+## 1. Built and working
+
+### 1.1 PTP -> NTP fallback (branch `local/ntp-fallback`, commit `b252561`)
+
+The LG advertises PTP but its SETUP response omits
+`timingPeerInfo.ClockID` and returns `timingPort:0`. Upstream v0.7.0 retries the
+control connection **once, immediately**, while the TV restarts its AirPlay
+service -> `connection reset by peer` and the cast always fails:
+
+```
+PTP timing unavailable (configure PTP media clock: receiver did not establish a
+PTP clock: SETUP response omitted timingPeerInfo.ClockID); reconnect for NTP:
+refresh receiver info: ... connection reset by peer
+```
+
+Fix applied is upstream PR #96 (`theskimountaineer:ntp-fallback-retry`):
+
+- `reconnectForNTPFallback`: retries the replacement control connection every
+  2 s inside a 60 s window instead of once.
+- `-timing auto|ntp` flag: `ntp` skips PTP entirely (also wired to daemon mode
+  through `Config.ForceNTP`).
+
+With `-timing ntp` a cast reaches `mirror session ready` in ~4 s, verified
+end-to-end through the daemon (`timing_protocol: NTP`, 3840x2160 HEVC, audio up).
+
+### 1.2 Installed binary
+
+`/usr/bin/doubletake` is the fork build, not the v0.7.0 release:
+
+```
+$ doubletake --version
+doubletake pr96 (b252561c4249)
+```
+
+Built from the fork; the build does not need root (see
+`~/bin/build-doubletake.sh`). Fedora has the GStreamer runtime but not the
+`-devel` headers, so the script downloads `gstreamer1-devel`,
+`gstreamer1-plugins-base-devel`, `libdrm-devel` as RPMs, unpacks them into a
+private sysroot and points `PKG_CONFIG_PATH` / `CGO_CFLAGS` / `CGO_LDFLAGS` at
+it. Without those headers the build fails on `gstreamer-1.0`, `gstreamer-app-1.0`,
+`gstreamer-video-1.0`, then `libdrm`.
+
+### 1.3 Daemon
+
+```
+# ~/.config/systemd/user/doubletake.service.d/timing.conf
+[Service]
+ExecStart=
+ExecStart=/usr/bin/doubletake -daemonize -timing ntp -bitrate 12000
+```
+
+Note the empty `ExecStart=` first: without it the drop-in *appends* a second
+`ExecStart` and systemd refuses to start the unit.
+
+Enabled and running (`systemctl --user status doubletake`), socket at
+`/run/user/1000/doubletake.sock`, continuous mDNS discovery.
+
+### 1.4 GNOME Shell indicator (replaces the bundled KDE plasmoid)
+
+Source: `~/doubletake-status/`
+Installed: `~/.local/share/gnome-shell/extensions/doubletake@alialjaffer.com/`
+Enabled: yes, in `org.gnome.shell enabled-extensions`.
+
+Native panel indicator, modelled on the existing `airpods-status` extension.
+It is a thin client over `doubletake ctl` (no protocol reimplementation):
+
+- panel icon: dim when idle, blue when mirroring
+- device rows (active first, then by IP): click connects, click again disconnects
+- live subtitle per streaming device: `3840x2160 · HEVC · 12.0 Mbps · NTP`
+- inline credential row: 4-digit field for on-screen PINs, masked field for
+  configured passwords (honours `credential_kind`), Enter submits, X disconnects
+- Mute/Unmute audio, Disconnect all, Scan for devices
+- "Start doubletake daemon" appears only when the control socket is missing
+- polls `status` every 3 s and `devices` every 20 s, polls never queue behind a
+  slow `connect`
+
+Implementation notes worth keeping:
+
+- Only `PopupBaseMenuItem`, `PopupMenuSection`, `PopupSeparatorMenuItem` are
+  used. `PopupImageMenuItem` / `PopupSwitchMenuItem` constructors churn between
+  Shell releases.
+- Style the menu via `menu.actor.add_style_class_name(...)`; `PopupMenuBase` is
+  **not** a widget, so `menu.add_style_class_name()` throws.
+- `metadata.json` lists shell-version 45-51. Shell 51 marks extensions
+  `OUT OF DATE` (and does not load them) if 51 is missing.
+- Installed but **not yet loaded**: Shell only scans the extensions directory at
+  startup, so this needs a logout/login on Wayland.
+
+Known follow-ups: the extension does not expose volume (`ctl volume`), media
+playback (`ctl play`), or per-stream choice when several receivers are active.
+
+### 1.5 KDE plasmoid (installed, unusable here)
+
+The bundled `plasmoid/` was copied to
+`~/.local/share/plasma/plasmoids/org.doubletake.plasmoid/` and is valid, but
+this host is GNOME: no `plasmashell`, no `kpackagetool6`, no `org.kde.*` QML
+modules. Left in place for any future Plasma machine.
+
+---
+
+## 2. Measurements (worth not repeating)
+
+### 2.1 Method
+
+Requested bitrate is honoured exactly. Measured at the socket:
+
+```bash
+ss -tin dst 192.168.8.182   # take bytes_sent twice, N seconds apart
+```
+
+`-bitrate 25000` -> 25.7 Mbit/s measured; `100000` -> 102.4 Mbit/s. The
+`-bitrate` plumbing (CLI -> `Config.Bitrate` -> `StreamConfig` ->
+`CaptureConfig` -> `nvh265enc bitrate=`) is honest.
+
+### 2.2 Colour handling is correct already
+
+The CPU capture path emits a correct BT.709 / TV-range stream:
+
+```
+color_range=tv  color_space=bt709  color_transfer=bt709  color_primaries=bt709
+white -> Y=235, black -> Y=16
+```
+
+There is **no** colorimetry code in the capture pipeline (`grep -i colorimetry`
+returns nothing); GStreamer's defaults happen to be right. So "colours look
+brighter/washed out on the TV" is not a range or matrix bug. Prime suspects, in
+order: the TV's own picture mode (Vivid/Standard with dynamic contrast and
+colour enhancement; set Filmmaker/ISF, sharpness ~0), then 4:2:0 chroma loss at
+low bitrate.
+
+### 2.3 CPU capture path ceilings (real content, valid)
+
+| canvas | fps | bitrate | result |
+|---|---|---|---|
+| 1920x1080 h264 | 60 | 25000 | stable, 40 s soak, 0 errors, ~40 % of one core |
+| 3840x2160 HEVC | 30 | 12000 | stable |
+| 3840x2160 HEVC | 30 | 13000+ | `broadcast sink backlog limit exceeded` |
+| 3840x2160 HEVC | 60 | any | fails, even at 6000 |
+| 2560x1440 HEVC | 30 | any | fails: the TV will not accept a 1440p canvas |
+
+Interpretation: the 4K canvas is upscaled from the 2560x1440 screen by
+`videoscale`, and the CPU pipeline cannot sustain 4K at 60 fps. 1080p60 at
+25 Mbit/s looks better per pixel (0.20 bpp vs 0.048 bpp at 4K30/12M) but throws
+away resolution.
+
+### 2.4 Relay budget constants
+
+`internal/airplay/capture_broadcast.go`:
+
+- `broadcastSinkQueueBytes = 8 << 20` (8 MiB)
+- `broadcastSinkFrameQueueDuration = 250 * time.Millisecond`
+  (~15 frames at 60 fps, ~7 at 30 fps)
+
+Exceeding either aborts the sink with `broadcast sink backlog limit exceeded`.
+The 8 MiB comment assumes "the maximum supported 12 Mbit/s bitrate"; both
+constants are sized for the CPU path and would need revisiting for any
+high-bitrate work.
+
+### 2.5 Black-frame detector (use this, it is cheap)
+
+NVENC does **not** pad a CBR target when the picture is static black, so encoded
+bytes per frame distinguish black from content:
+
+| content | bytes/frame at 1080p30 CBR 20 Mbit/s |
+|---|---|
+| black | 0.2 KB (target would be 83.3 KB) |
+| smpte bars | 96.8 KB |
+
+Consequence: socket throughput is a valid black-detector. A live stream pushing
+`-bitrate 100000` measured 102.4 Mbit/s; black at 60 fps would be ~0.1 Mbit/s.
+Use `bytes/frame` (or a decode + Y-max check) as the gate for any capture change;
+never accept "state=streaming" as evidence.
+
+### 2.6 GL capture path: works live, and the trap I fell into
+
+Goal was to move scale + colour conversion to the GPU, since the CPU path runs
+`videoconvert` (x2), `videoflip`, `videoscale` and `compositor` on CPU before
+NVENC. A fourth Wayland plan was added (branch `wip/gl-capture`, `8e843c8`):
+
+```
+pipewiresrc (DMABuf) ! glupload ! glcolorconvert ! glcolorscale
+  ! glvideoflip ! glcolorconvert(->NV12) ! gldownload
+  ! compositor(pace) ! queue ! nvh265enc
+```
+
+A leaky head queue (`queue max-size-buffers=2 leaky=downstream`) is required:
+the GPU path drains the portal's startup burst instantly, and the relay budget
+in `capture_broadcast.go` (250 ms / ~15 frames) aborts the sink otherwise. That
+was the first failure mode observed (`broadcast sink backlog limit exceeded`
+about 2 s after streaming began) and the leaky queue fixed it.
+
+Measured, real content, back-to-back on the same TV:
+
+| config | CPU path | GL path |
+|---|---|---|
+| 1080p60 @ 25 Mbit/s | 39.5 % of a core | **13 %**, 40 s soak, 0 errors |
+| 4K30 @ 12 Mbit/s | 39.7 % | 20 % |
+| 4K30 @ 20 Mbit/s | fails (13 M is the CPU-path ceiling) | works |
+| 4K60 @ 12 / 25 Mbit/s | fails even at 6 M | works, 23-27 % CPU, 40 s soak |
+| 4K60 @ 100 Mbit/s | - | works, 102.4 Mbit/s measured, 29 % CPU |
+
+So the earlier CPU-path "receiver ceilings" (4K capped ~12 Mbit/s, 60 fps
+impossible) were **sender limits**, not the TV. With the GPU path: 4K60 and
+100 Mbit/s both work.
+
+### The trap
+
+A standalone `gst-launch` reproduction using a system-memory source looked like
+it proved the path sends black:
+
+```
+videotestsrc (system memory) ! glupload ! glcolorconvert -> NV12 -> nvh265enc
+  = 20 white frames -> 724 bytes -> decoded Y=16/16 (black)
+glupload ! gldownload -> all zeros (RGBA, OpenGL3, desktop GL, EGL/GLES2)
+```
+
+I concluded the whole GL path was broken and retracted the numbers. **That was
+wrong.** The failing piece is `glupload`'s *system-memory upload* path only:
+
+- GL context creation succeeds: `OpenGL ES 3.2 NVIDIA`, RTX 4070 Ti SUPER, EGL/Wayland
+- `gltestsrc` (GL-native) -> `gldownload` gives real pixels (R 0..255)
+- system-memory -> GLMemory upload gives zeros, and I420/NV12 upload does not
+  even negotiate; RGBA negotiates but yields zeros
+- the live pipeline uploads **DMABuf** (`EGLImage` import), a different code
+  path, and that one works - proven by throughput: 102.4 Mbit/s cannot be black
+  (~0.1 Mbit/s), see 2.6
+
+Lesson: a reproduction that swaps the source's memory type does not validate the
+real pipeline. Gate on decoded pixels or bytes/frame instead.
+
+### Still true / open
+
+- `nvh265enc` accepts `video/x-raw(memory:GLMemory)` and `CUDAMemory`.
+- `glcolorscale` is RGBA-only, and `glvideoconvert` / `glvideorate` are not
+  installed. Frame pacing stays with `compositor` (`force-live=true` + a
+  `framerate=N/1` caps), which is system-memory only - hence the `gldownload`
+  before the pacer. Feeding NVENC straight from GLMemory would encode every
+  compositor commit (165 fps on this panel).
+- `glcolorscale` has no `add-borders`, so a source whose aspect ratio differs
+  from the receiver canvas is **stretched**. This is why the plan is behind
+  `DOUBLETAKE_GL_CAPTURE=1`.
+- Exact TV ceiling is between 100 and 120 Mbit/s: 100 verified with real
+  content; 110/120 attempts failed and crashed the TV's AirPlay service, but
+the receiver was already flaky from repeated sessions, so re-measure on a
+  freshly power-cycled TV before trusting that number.
+
+---
+
+### 2.7 Receiver fragility (important for testing)
+
+Rapid connect/disconnect cycles wedge the LG's AirPlay service: port 7000 starts
+refusing connections and 4K casts fail on *both* old and new binaries. It
+self-recovers after ~20-60 s, otherwise power-cycle the TV. Several early
+"4K is broken" conclusions in this project were this, not code.
+
+Sufficiently aggressive bitrates also crash the TV's AirPlay daemon outright
+(observed once at 150 Mbit/s).
+
+---
+
+## 3. What broke: system-memory GL upload (environment, not our code)
+
+See 2.7. `glupload` from system memory produces zeros on this machine
+(GStreamer 1.28.9 + NVIDIA driver), while DMABuf import works. Standalone
+`gst-launch` tests that feed system-memory sources into the GL path are
+meaningless here; use the real portal path or a decoded-pixel assertion.
+
+This is worth knowing for any future GPU work, but it is not a defect in
+`wip/gl-capture`.
+
+---
+
+## 4. To build, in priority order
+
+### P1 - Land the GL capture path properly
+
+The GL path works live (see 2.6) and roughly triples CPU headroom. What is
+missing before it can be the default:
+
+- **Letterboxing.** `glcolorscale` cannot pad. Options: compute the fitted size
+  from the portal stream size and pad on the GPU, put the scale after the pacer
+  for mismatched aspects, or fall back to the CPU path when
+  `source_ar != canvas_ar`.
+- **Replace the env var with a flag.** `-capture-backend auto|gl|system`, and
+  wire it through `Config` for daemon mode, the way `-timing` was.
+- **Capability probe.** Detect the broken system-memory upload
+  (`glupload` from `video/x-raw`, see 2.7) so the plan is only offered when it
+  will work, instead of relying on the startup probe.
+- **Keep the leaky head queue.** Without it the startup burst trips the relay
+  budget within ~2 s.
+
+**Acceptance test for any capture change:** assert bytes/frame (2.5) or decode a
+frame and check Y-max. Never accept "state=streaming" as proof of video.
+
+### P2 - Ceiling hunt with real content
+
+Once a path produces real frames, redo the sweep on that path: 4K60 at
+25/50/75/100 Mbit/s, verifying frames each time. Expect the 8 MiB / 250 ms relay
+constants in `capture_broadcast.go` to become the limiter; they were sized for
+12 Mbit/s.
+
+### P3 - TV as a second monitor
+
+The capture currently comes from one ScreenCast portal stream, i.e. the primary
+desktop. An extended desktop needs a **virtual output** as the cast target
+(`xdg-desktop-portal-gnome` exposes virtual-monitor sources; gnome-remote-desktop
+uses them), then capturing that stream instead of the primary. Scope:
+
+- request a virtual monitor from the portal, sized to the receiver canvas
+- new `-monitor`/`-extend` mode choosing primary vs virtual source
+- decide behaviour when nothing is on the second screen (cursor/blank handling)
+- interaction with `-bitrate`/`-fps` and the multi-receiver shared capture
+
+This is a new capture topology, not a tweak to the existing path.
+
+### P4 - Stremio integration
+
+**A Stremio addon cannot do this.** Addons only *supply stream URLs*
+(`manifest.json`, `catalog/`, `meta/`, `stream/`) and Stremio plays them in its
+own player. An addon cannot see, intercept or redirect the streams that other
+addons return, so it cannot hand a stream to doubletake. Stremio 1.3.1 is
+installed as Flatpak `com.stremio.Stremio`; its server settings are at
+`~/.var/app/com.stremio.Stremio/.stremio-server/server-settings.json`
+(`proxyStreamsEnabled: false`, `transcodeMaxWidth: 1920`).
+
+Workable integrations, in order of effort:
+
+1. **Cast-from-URL** (smallest): a `doubletake-cast` wrapper / tray action that
+   takes a URL (clipboard or argument) and runs
+   `doubletake -video-source URL`. Stremio can copy a stream link; the wrapper
+   casts it directly. This uses doubletake's media path, so **no screen capture
+   and no generation loss** — one encode instead of decode->composite->capture->re-encode.
+2. **External player**: if Stremio's UI supports it, point its external player at
+   `doubletake-cast`. This is the only way to make "click play in Stremio" end up
+   on the TV.
+3. **Local cast HTTP endpoint** (`POST /cast {url}` -> spawns doubletake): useful
+   for a browser bookmarklet, a phone shortcut, or the GNOME indicator becoming
+   a "cast this URL" dialog.
+
+Also relevant: `doubletake ctl play SOURCE [target]` already exists in daemon
+mode, so a cast endpoint may only need to call `ctl play`.
+
+### P5 - HDR
+
+Screen capture is SDR by design; `internal/airplay/capture.go` says the encoder
+is kept on 8-bit HEVC Main because "screen capture is SDR ... the sender's HDR
+path selects a display HDR mode before using 10-bit video". Receiver-side
+plumbing exists but is unused for capture (`receiverHDRCapability`,
+`HDRSupportedModes`, `DisplayHDRInfo` in `internal/airplay/client.go`).
+
+Real HDR needs: 10-bit P010 source, BT.2020 primaries, PQ/HLG transfer,
+HEVC Main10, receiver advertising HDR, and the correct `-resolution` HDR mode.
+For SDR sources it is pointless. For Stremio 4K HDR content, casting the file
+directly (P4.1) is the only route that preserves HDR at all.
+
+### P6 - Expose more of the daemon
+
+`doubletake ctl` already supports more than the indicator uses: `volume TARGET
+[DB]`, `play SOURCE`, `discover`, `devices`, `pin`. Worth adding to the GNOME
+indicator: volume slider, per-device stream details, and a "cast media" entry.
+
+### P7 - Fork maintenance
+
+- `~/doubletake` = fork clone, `origin` = `git@github.com:alialjaffer/doubletake`.
+  Upstream is not configured as a remote; add it to cherry-pick:
+  `git remote add upstream https://github.com/omarroth/doubletake`
+- Branches: `local/ntp-fallback` (working, deployed) and `wip/gl-capture`
+  (GL plan that works live; commit message says "BROKEN" because of the
+  system-memory-upload trap in 2.5 - the message is misleading, the code is
+  not). Rename/squash before it becomes the default.
+- Build: `~/bin/build-doubletake.sh [out] [src]` (userspace RPM sysroot recipe,
+  reused sysroot at `/tmp/dt-gstroot`; re-extract if `/tmp` is cleared).
+- Deployment is manual: build, `sudo install -m755 <binary> /usr/bin/doubletake`,
+  `systemctl --user restart doubletake`.
+- The GNOME indicator lives outside the fork in `~/doubletake-status/`
+  (installed copy in the extensions dir). Consider its own repo.
+- `airpods-status@alialjaffer.com` is currently `OUT OF DATE` on Shell 51
+  (metadata stops at 50) and therefore not loading.
+
+---
+
+## 5. Quick reference
+
+```bash
+# status / devices
+doubletake ctl status; doubletake ctl devices
+# cast / stop
+doubletake ctl connect 192.168.8.182
+doubletake ctl disconnect
+# volume, media
+doubletake ctl volume 192.168.8.182 -20
+doubletake ctl play /path/or/url 192.168.8.182
+# direct media cast, no screen capture (one encode, keeps the source quality)
+doubletake -target 192.168.8.182 -timing ntp -video-source <file-or-url>
+# rebuild + deploy
+~/bin/build-doubletake.sh /tmp/dt && sudo install -m755 /tmp/dt /usr/bin/doubletake
+systemctl --user restart doubletake
+```
+
+Files touched outside the repo:
+
+- `~/.config/systemd/user/doubletake.service.d/timing.conf`
+- `~/.local/share/gnome-shell/extensions/doubletake@alialjaffer.com/`
+- `~/doubletake-status/` (extension source)
+- `~/bin/build-doubletake.sh`, `~/bin/doubletake-pr96`, `~/bin/doubletake-gl` (broken)
