@@ -71,11 +71,14 @@ if [ -z "$BUILT" ]; then
 	# CGO_ENABLED=1: media playback and the GStreamer audio/video graph need it,
 	# and Homebrew gstreamer is present here. A CGO-free build would run the
 	# daemon but silently lose casting, which is the whole point.
+	# The ldflags match build-doubletake.sh on Fedora so `--version` reports the
+	# same commit on both machines instead of a bare "devel".
 	BUILT="$SRC/doubletake.new"
+	ldflags="-X doubletake/internal/version.Version=$(cd "$SRC" && git describe --tags --always --dirty 2>/dev/null || echo devel) -X doubletake/internal/version.Commit=$(cd "$SRC" && git rev-parse --short HEAD 2>/dev/null || echo unknown)"
 	if [ "$CHECK" = 1 ]; then
-		say "would: cd $SRC && CGO_ENABLED=1 go build -o $BUILT ./cmd/doubletake"
+		say "would: cd $SRC && CGO_ENABLED=1 go build -ldflags=... -o $BUILT ./cmd/doubletake"
 	else
-		( cd "$SRC" && CGO_ENABLED=1 go build -o "$BUILT" ./cmd/doubletake )
+		( cd "$SRC" && CGO_ENABLED=1 go build -ldflags="$ldflags" -o "$BUILT" ./cmd/doubletake )
 	fi
 fi
 
