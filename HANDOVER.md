@@ -519,10 +519,37 @@ AirPlay service after most sessions, so expect to reset it between items.
    Overshoot crashes the TV's AirPlay service; reset afterwards and do
    not re-attempt above 100 Mbit/s without expecting that.
 
-## 6. Stremio on Fedora: the two bugs that blocked it (fixed this session)
+## 5. Quick reference
 
-Checklist item 3 failed for two independent reasons. Both are fixed and
-verified live against the LG.
+```bash
+# status / devices
+doubletake ctl status; doubletake ctl devices
+# cast / stop
+doubletake ctl connect 192.168.8.182
+doubletake ctl disconnect
+# volume, media
+doubletake ctl volume 192.168.8.182 -20
+doubletake ctl play /path/or/url 192.168.8.182
+# direct media cast, no screen capture (one encode, keeps the source quality)
+doubletake -target 192.168.8.182 -timing ntp -video-source <file-or-url>
+# rebuild + deploy to BOTH /usr/bin and the daemon binary, then verify
+~/bin/deploy-doubletake
+```
+
+Files touched outside the repo:
+
+- `~/.config/systemd/user/doubletake.service.d/timing.conf`
+- `~/.local/share/gnome-shell/extensions/doubletake@alialjaffer.com/`
+- `~/doubletake-status/` (extension source)
+- `~/bin/build-doubletake.sh`, `~/bin/doubletake-pr96`, `~/bin/doubletake-gl` (broken)
+
+---
+
+## 6. Stremio on Fedora: what was actually broken
+
+Started as checklist item 3. Two real bugs were found and fixed; the UI
+problem and two casting symptoms are documented as open/unreproduced rather
+than claimed as solved. Read 6.6-6.10 for the current state.
 
 ### 6.1 `-hdr` was never actually working on this GStreamer build
 
@@ -699,29 +726,59 @@ Cost of the overrides: Stremio runs third-party addon JavaScript and now has
 broad host-execution rights. Revert both with
 `flatpak override --user --reset com.stremio.Stremio`, which also re-hides MPV.
 
----
+### 6.8 Audio: proven correct at the sender (2026-12-14)
 
-## 5. Quick reference
+No TV needed for this one. Running the media pipeline's own audio chain for
+the Stremio source and writing raw PCM:
 
 ```bash
-# status / devices
-doubletake ctl status; doubletake ctl devices
-# cast / stop
-doubletake ctl connect 192.168.8.182
-doubletake ctl disconnect
-# volume, media
-doubletake ctl volume 192.168.8.182 -20
-doubletake ctl play /path/or/url 192.168.8.182
-# direct media cast, no screen capture (one encode, keeps the source quality)
-doubletake -target 192.168.8.182 -timing ntp -video-source <file-or-url>
-# rebuild + deploy
-~/bin/build-doubletake.sh /tmp/dt && sudo install -m755 /tmp/dt /usr/bin/doubletake
-systemctl --user restart doubletake
+gst-launch-1.0 playbin uri="$(cat /tmp/url)" flags=audio video-sink=fakesink \
+  audio-sink="queue ! audioconvert ! audioresample \
+    ! audio/x-raw,rate=48000,channels=2,format=S16BE,layout=interleaved \
+    ! audiobuffersplit output-buffer-duration=1 ! filesink location=/tmp/a.raw"
 ```
 
-Files touched outside the repo:
+Analysing 2863 s of stereo PCM sampled across the file:
 
-- `~/.config/systemd/user/doubletake.service.d/timing.conf`
-- `~/.local/share/gnome-shell/extensions/doubletake@alialjaffer.com/`
-- `~/doubletake-status/` (extension source)
-- `~/bin/build-doubletake.sh`, `~/bin/doubletake-pr96`, `~/bin/doubletake-gl` (broken)
+- peaks reach 32768 (full scale), RMS up to ~19k and varying -> real programme
+audio, not silence and not stuck DC
+- L and R differ -> a genuine 5.1 downmix, not mono duplicated
+- ~0.2 % of samples at full scale -> normal for film audio, no hard clipping
+
+So E-AC3 5.1 Atmos is decoded and downmixed correctly, and audio leaves the
+sender. **If a cast is silent while the log says `media audio enabled`, the loss
+is at the receiver/TV end** - TV volume, `ctl status` `audio_muted`, or the TV
+muting the AirPlay audio stream. Do not go looking for a decode bug in the
+pipeline first; it has been measured correct.
+
+### 6.9 Binary drift (fixed by tooling)
+
+The daemon used to run `~/bin/doubletake-fork` while the CLI was
+`/usr/bin/doubletake`. They drifted: after the 6.6 fixes `/usr/bin/doubletake`
+was a build without the 5 s probe or the audio logging, which silently changes
+how a CLI cast behaves versus a daemon cast.
+
+`~/bin/deploy-doubletake [BINARY]` now installs one build to both paths,
+verifies the hashes match, restarts the daemon and prints each consumer's
+version. Use it instead of `install` + `systemctl restart` by hand.
+
+The unit is deliberately still on `~/bin/doubletake-fork` (no sudo needed for a
+daemon-only fix). Switching the unit to `/usr/bin/doubletake` is fine only
+after `deploy-doubletake` has run; pointing it at a stale `/usr/bin` build
+regresses the daemon.
+
+### 6.10 Still open: the probes block SETUP (design, not yet done)
+
+`sourceIsHDR` runs inside `PrepareCapture`, i.e. before the AirPlay SETUP, so
+the 5 s cap is a compromise both ways: a slow torrent endpoint still costs up
+to 5 s of handshake, and a legitimately slow HDR source silently loses HDR.
+
+The proper shape is not another timeout tweak:
+
+1. start the receiver handshake and the source probe **concurrently**;
+2. if the probe lands before the encoder is committed, use its answer;
+3. otherwise start SDR and, if the probe later reports HDR, restart only the
+   video encoder (the receiver already reads profile/colour from the
+   bitstream, so this needs no new SETUP - see P5).
+
+Until then, `-hdr` is honest but best-effort for URL sources.
