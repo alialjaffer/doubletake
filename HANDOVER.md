@@ -3,7 +3,7 @@
 State of the local doubletake setup: what works, what was measured, what broke,
 and what to build next.
 
-Last updated: 2026-12-12.
+Last updated: 2026-12-13 (Stremio/Fedora session).
 
 Hardware / environment:
 
@@ -518,6 +518,188 @@ AirPlay service after most sessions, so expect to reset it between items.
 6. **Ceiling probe LAST**: 4K60 mirror at -bitrate 110000 for ~20 s.
    Overshoot crashes the TV's AirPlay service; reset afterwards and do
    not re-attempt above 100 Mbit/s without expecting that.
+
+## 6. Stremio on Fedora: the two bugs that blocked it (fixed this session)
+
+Checklist item 3 failed for two independent reasons. Both are fixed and
+verified live against the LG.
+
+### 6.1 `-hdr` was never actually working on this GStreamer build
+
+`nvh265enc` in GStreamer 1.28.9 exposes **no settable `profile` property**
+(it appears only as a sink-pad *capability*). The HDR candidate in
+`selectGstHEVCEncoder` passed `profile=main-10`, so `gst_parse_launchv`
+rejected the entire pipeline:
+
+```
+WARNING: erroneous pipeline: no property "profile" in element "nvh265enc"
+```
+
+Consequence: every `-hdr` media cast died while building the graph. The
+earlier "HDR verified on the LG" result predates this GStreamer version (or
+was read from a log line that only announces the *selection*, before the
+graph is built). **`[CAPTURE] using ... Main10 HDR` is NOT proof of video** -
+same trap as section 2.5.
+
+Fix: dropped `profile=main-10`. The Main10 profile is implied by the P010
+input caps and NVENC derives it. Verified by encoding the Jellyfin sample:
+output is `profile=Main 10, pix_fmt=yuv420p10le, color_transfer=bt2020-12,
+color_primaries=bt2020`.
+
+### 6.2 `-hdr` on a non-HDR source is now harmless
+
+`-hdr` was an assertion, not a request: it forced P010 + `bt2020,transfer=smpte2084`
+onto *any* media source. On an 8-bit SDR file that mislabels colour (and would
+have shown a false HDR badge on the TV).
+
+Fix: `PrepareCapture` now runs `sourceIsHDR()` first and downgrades to SDR when
+the source is not confirmed 10-bit with a PQ/HLG transfer:
+
+- probe via `ffprobe` (`pix_fmt`, `color_transfer`), 8 s timeout, before SETUP
+- requires BOTH 10-bit pix_fmt AND `smpte2084`/`arib-std-b67` transfer
+- 8-bit-but-tagged-PQ counts as SDR (re-encoding 8-bit data as PQ is banding + a false badge)
+- missing ffprobe, missing file, unreadable URL, timeout => SDR (fails safe)
+
+Logs `[CAPTURE] -hdr ignored: source is not 10-bit HDR; using SDR HEVC`.
+
+Verified: `-hdr` on an SDR 1080p H.264 clip logs the ignore line and plays as
+`NVENC HEVC Main hardware encoding`.
+
+### 6.3 dt-cast mpv mode crashed on local files (proxy on a path)
+
+mpv mode wrapped **every** source through the header proxy, including local
+paths. `urlparse("/tmp/x.mkv").hostname` is `None`, so the proxy raised:
+
+```
+TypeError: expected string or bytes-like object, got 'NoneType'  (http/client.py _validate_host)
+```
+
+This made the Stremio trampoline fail for any local/cached file - the common
+case for torrent streams already on disk. CLI mode already skipped the proxy
+when there was nothing to inject; mpv mode did not.
+
+Fix in `~/bin/doubletake-cast`:
+
+- new `_is_remote_source(url)` - true only for http(s) with a hostname
+- `Cast.play()` proxies only remote sources; local paths / `file://` go direct
+- `ProxyHandler._handle` also returns 502 (instead of a traceback) when a
+  decoded target has no host
+
+### 6.4 Daemon needed `-hdr` (now set)
+
+The running daemon had no `-hdr`, so every `ctl play` / trampoline cast was
+SDR regardless of source. Drop-in now ends with `-hdr`:
+
+```
+ExecStart=/home/alialjaffer/bin/doubletake-fork -daemonize -timing ntp
+  -capture-backend auto -resolution max -fps 60 -bitrate 40000
+  -target-latency-ms 100 -hdr
+```
+
+Because of 6.2, leaving `-hdr` on permanently is now safe: SDR sources fall
+back automatically, HDR sources get Main10/PQ.
+
+### 6.5 Verified chain
+
+`flatpak run io.mpv.Mpv /tmp/hdr-sample.mkv` (exactly what server.js runs)
+-> trampoline -> host dt-cast -> daemon -> `Main10 HDR encoding`, no traceback,
+clean `cast ended`. Tests: `go test ./internal/airplay ./internal/daemon` pass.
+
+Still open: clicking play inside the Stremio UI itself, and confirming the
+TV shows the HDR badge for the HDR sample (the bitstream is right; needs eyes
+on the panel).
+
+### 6.6 Corrections and live results (later same session)
+
+**The `-hdr` probe must not block SETUP, but may not be disabled either.**
+A first fix skipped probing remote sources entirely. That broke the one case
+P5 was built for: the Jellyfin HDR10 test video is a *remote* URL and takes
+~3 s to probe. Current behaviour: every source is probed with a **5 s** cap;
+on timeout the cast proceeds as SDR and says so:
+
+```
+[CAPTURE] HDR source probe timed out after 5s; casting as SDR
+[CAPTURE] source is not 10-bit HDR; using SDR HEVC     # probe ok, SDR source
+```
+
+Verified live, both streaming to the LG (killed by the test timeout, not
+error): Jellyfin HDR10 URL -> `Main10 HDR encoding`; Stremio 2:1 SDR URL ->
+`Main hardware encoding`.
+
+**The real Stremio source was a 10-bit SDR remux, not HDR:**
+
+```
+/3ef345918d429435f59a24d9239ee81289029345/0?
+  hevc Main 10, 2160x1080 (2:1), yuv420p10le, bt709/bt709, range=tv
+  eac3 "Dolby Digital Plus + Dolby Atmos", 48 kHz, 5.1(side)
+  4x subrip
+```
+
+So `source is not 10-bit HDR` was **correct**, not a bug: 10-bit depth alone is
+not HDR, the transfer is bt709.
+
+**Its aspect ratio is 2.00:1 vs the TV's 1.778:1** -> pillarboxing is expected
+for this title (bars left/right). That is geometry, not a defect.
+
+**"Pink bars" was NOT reproduced.** Frames decoded from that URL
+(`videoconvert` -> NV12/bt709, and the RGBA path) contained no magenta; the
+apparent magenta readings were rounding noise (RGB 2-5/255) inside a 99.7%
+black credits frame. Any earlier claim that pink was confirmed was wrong.
+Still unexplained if seen on the panel: suspects are the GL backend
+(`-capture-backend auto`) and the TV's own picture mode (2.2). Distinguish with
+`-capture-backend system`.
+
+**Silence was not the audio path refusing to start.** The media graph now logs
+its audio decision, because "no sound" was previously indistinguishable from a
+muted TV:
+
+```
+[CAPTURE] media audio enabled
+[CAPTURE] receiver negotiated no audio stream; casting video only (no sound)
+[CAPTURE] media audio disabled (-no-audio); video only
+```
+
+For the Stremio E-AC3 5.1 source the log says `media audio enabled`, and
+`playbin` decodes E-AC3 here (`avdec_eac3`) with a working 5.1 -> stereo
+downmix (`audioconvert` to `channels=2`). E-AC3/Atmos is decoded and downmixed,
+not passed through. If sound is missing while the log says `media audio
+enabled`, the audio reached the sender and stopped at the receiver/TV side:
+check TV volume and `ctl status` (`audio_muted`).
+
+### 6.7 Fedora UI: unresolved, and not a version mismatch
+
+Stremio 1.3.1 / server 4.23.0 already resolves `io.mpv.Mpv`
+(`asLinuxPaths("io.mpv.Mpv", ["/usr/bin/mpv"])`), so MPV is a supported
+external player. The server-side device list is provably correct:
+
+```bash
+curl -s http://127.0.0.1:11470/casting/
+# [{"name":"MPV","type":"external","id":"mpv"}, {LG TV, type tv}]
+```
+
+Getting there needed TWO overrides; one alone does nothing:
+
+```bash
+flatpak override --user --talk-name=org.freedesktop.Flatpak com.stremio.Stremio
+flatpak override --user --filesystem="$HOME/.local/share/flatpak:ro" com.stremio.Stremio
+```
+
+- talk-name grants *execution* of host commands.
+- the filesystem grant is what makes `fs.existsSync` pass. `~/.local/var:ro`
+  is NOT enough: `~/.local/var/flatpak/app/io.mpv.Mpv` is a symlink into
+  `~/.local/share/flatpak`, and Flatpak will not follow a symlink out of a
+  shared subtree. Share the real target.
+
+Despite that, **the UI still does not show MPV on this Fedora box**, while the
+Mac does. Server detection is correct, so the remaining gap is in the webview
+UI layer, not in detection or version. Do not re-derive this from `server.js`
+without querying `/casting/` first - it is the only reliable check.
+
+Cost of the overrides: Stremio runs third-party addon JavaScript and now has
+broad host-execution rights. Revert both with
+`flatpak override --user --reset com.stremio.Stremio`, which also re-hides MPV.
+
+---
 
 ## 5. Quick reference
 

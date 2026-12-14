@@ -34,7 +34,11 @@ type CaptureConfig struct {
 	// HDR requests the 10-bit Main10 HEVC encoder with BT.2020/PQ
 	// colorimetry. Media playback only: screen capture is SDR, so this is
 	// ignored there. Requires HDRAccepted (the receiver advertises a Main10
-	// HDR mode); without it the SDR encoder is selected instead.
+	// HDR mode) and a source that actually carries HDR signalling; without
+	// either the SDR encoder is selected instead.
+	//
+	// Forcing BT.2020/PQ onto an 8-bit SDR source would mislabel its colour,
+	// so an unconfirmed source stays SDR (see sourceIsHDR).
 	HDR bool
 
 	// HDRAccepted records that the receiver advertised an HDR display mode
@@ -278,6 +282,88 @@ func probeX11CaptureSource(ctx context.Context, display string, cfg CaptureConfi
 	return nil
 }
 
+// hdrSourceProbeTimeout bounds the source colour probe. It runs before SETUP,
+// so it must be short enough to stay clear of the receiver's deadline. A local
+// file answers in ~0.1s; a healthy CDN answers in ~3s. Torrent-backed Stremio
+// endpoints can stall indefinitely, and those are exactly the sources that must
+// not hold up pairing - on timeout the source simply stays SDR.
+const hdrSourceProbeTimeout = 5 * time.Second
+
+// sourceIsHDR reports whether a media source actually carries HDR signalling:
+// a 10-bit pixel format with an HDR transfer function (PQ or HLG). Returning
+// false is always safe - the SDR encoder plays any source correctly - so an
+// unreadable, unsupported or non-local source stays SDR rather than being
+// re-labelled BT.2020/PQ.
+func sourceIsHDR(source string) bool {
+	switch source {
+	case "", "-":
+		return false
+	}
+	ffprobe, err := exec.LookPath("ffprobe")
+	if err != nil {
+		// Without a probe the source is unconfirmed. Do not guess HDR.
+		log.Printf("[CAPTURE] ffprobe not found; -hdr stays off (cannot confirm HDR source)")
+		return false
+	}
+	if !remoteMediaSource(source) {
+		if info, statErr := os.Stat(source); statErr != nil || info.IsDir() {
+			return false
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), hdrSourceProbeTimeout)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, ffprobe,
+		"-v", "error",
+		"-select_streams", "v:0",
+		"-show_entries", "stream=pix_fmt,color_transfer,color_primaries",
+		"-of", "default=noprint_wrappers=1",
+		mediaSourceURI(source),
+	).Output()
+	if err != nil {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			// Torrent-backed and other slow endpoints land here. Staying SDR
+			// keeps the receiver handshake honest rather than stalling it.
+			log.Printf("[CAPTURE] HDR source probe timed out after %s; casting as SDR", hdrSourceProbeTimeout)
+			return false
+		}
+		log.Printf("[CAPTURE] HDR source probe failed (%v); treating source as SDR", err)
+		return false
+	}
+	if !hdrFromProbeOutput(string(out)) {
+		log.Printf("[CAPTURE] source is not 10-bit HDR; using SDR HEVC")
+		return false
+	}
+	return true
+}
+
+// hdrFromProbeOutput interprets ffprobe's key=value colour fields. 10-bit is
+// required: an 8-bit source tagged PQ is still re-encoded from 8-bit data, so
+// the 10-bit path would only add banding and a false HDR badge on the TV.
+func hdrFromProbeOutput(out string) bool {
+	tenBit := false
+	hdrTransfer := false
+	for _, line := range strings.Split(out, "\n") {
+		key, value, ok := strings.Cut(strings.TrimSpace(line), "=")
+		if !ok {
+			continue
+		}
+		switch key {
+		case "pix_fmt":
+			switch value {
+			case "yuv420p10le", "yuv422p10le", "yuv444p10le",
+				"p010le", "yuv420p12le", "yuv420p16le":
+				tenBit = true
+			}
+		case "color_transfer":
+			switch strings.ToLower(value) {
+			case "smpte2084", "arib-std-b67":
+				hdrTransfer = true
+			}
+		}
+	}
+	return tenBit && hdrTransfer
+}
+
 // PrepareCapture selects and validates the capture path. Wayland portal access
 // is acquired immediately; X11 needs no external session and is merely
 // validated until Start is called.
@@ -287,6 +373,13 @@ func PrepareCapture(ctx context.Context, cfg CaptureConfig) (*CapturePreparation
 	}
 	if err := ValidateHWAccel(cfg.HWAccel); err != nil {
 		return nil, err
+	}
+	// -hdr is a request, not an assertion: only a source that is really HDR
+	// (10-bit + PQ/HLG) may claim BT.2020/PQ. An SDR source keeps the SDR
+	// encoder so the flag is harmless rather than producing mislabelled
+	// colour or a pipeline that fails to start.
+	if cfg.HDR && !sourceIsHDR(cfg.MediaSource) {
+		cfg.HDR = false
 	}
 	if !HasInProcessGStreamer() {
 		if cfg.MediaSource != "" {
@@ -2493,9 +2586,15 @@ func selectGstHEVCEncoder(cfg CaptureConfig, hasElement func(string) bool, annou
 			// HDR media: 10-bit Main10 with BT.2020/PQ. Only offered when the
 			// caller asserts HDR content (media playback); the GL plan cannot
 			// render P010, so those sessions use the system-memory plan.
+			//
+			// The profile is implied by the P010 input format: nvh265enc
+			// derives main-10 from 10-bit caps and exposes no settable
+			// "profile" property (GStreamer 1.28 advertises profile only as a
+			// sink-pad capability). Passing profile=main-10 makes
+			// gst_parse_launch reject the whole pipeline, so never set it here.
 			method: "nvenc", element: "nvh265enc", label: "NVENC HEVC Main10 HDR encoding (nvh265enc)",
 			result: encoderResult{codec: VideoCodecHEVC, rawFormat: "P010_10LE", colorimetry: "colorimetry=bt2020,transfer=smpte2084", parts: gstStage{
-				"nvh265enc", "profile=main-10", fmt.Sprintf("bitrate=%d", bitrate), fmt.Sprintf("gop-size=%d", keyframeInterval),
+				"nvh265enc", fmt.Sprintf("bitrate=%d", bitrate), fmt.Sprintf("gop-size=%d", keyframeInterval),
 				"rc-mode=cbr", "preset=p3", "tune=ultra-low-latency", "zerolatency=true", "aud=true",
 			}},
 		},

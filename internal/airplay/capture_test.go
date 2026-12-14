@@ -1914,8 +1914,13 @@ func TestHEVCEncoderHDRSelection(t *testing.T) {
 		t.Fatalf("HDR media selection = format %q colorimetry %q, want P010_10LE BT.2020/PQ",
 			result.rawFormat, result.colorimetryCaps())
 	}
-	if !strings.Contains(strings.Join(result.parts, " "), "profile=main-10") {
-		t.Fatalf("HDR encoder parts missing profile=main-10: %v", result.parts)
+	if !strings.Contains(strings.Join(result.parts, " "), "bitrate=20000") {
+		t.Fatalf("HDR encoder parts missing bitrate: %v", result.parts)
+	}
+	// nvh265enc derives main-10 from 10-bit caps and has no settable profile
+	// property; setting it makes gst_parse_launch reject the pipeline.
+	if strings.Contains(strings.Join(result.parts, " "), "profile=") {
+		t.Fatalf("HDR encoder parts must not set profile: %v", result.parts)
 	}
 
 	// Screen capture is SDR even when HDR is requested: the source has no

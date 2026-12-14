@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -79,8 +80,18 @@ func mediaSourceURI(source string) string {
 // canvas and audio codec. A video-only session does not create an audio graph.
 func (s *MirrorSession) StartMediaCapture(p *CapturePreparation, width, height int, codec VideoCodec) (*ScreenCapture, error) {
 	if s.noAudio || !s.HasAudio() {
+		// Silent-video looks identical to "the TV is muted" from the sofa, so
+		// say which condition caused it. HasAudio() is false when the receiver
+		// negotiated no audio stream in SETUP.
+		switch {
+		case s.noAudio:
+			log.Printf("[CAPTURE] media audio disabled (-no-audio); video only")
+		default:
+			log.Printf("[CAPTURE] receiver negotiated no audio stream; casting video only (no sound)")
+		}
 		return p.StartWithCodec(width, height, codec)
 	}
+	log.Printf("[CAPTURE] media audio enabled")
 	return p.startWithContextAndCodec(nil, width, height, codec, s)
 }
 
