@@ -1,0 +1,121 @@
+#!/usr/bin/env bash
+# Deploy a doubletake build to every place that runs it, and prove they match.
+#
+# There are two consumers and they drifted apart once already:
+#   /usr/bin/doubletake          the installed CLI ("doubletake ctl ...", scripts)
+#   ~/bin/doubletake-fork        what ~/.config/systemd/user runs as the daemon
+#
+# Running this makes both the same binary and restarts the daemon, so
+# "which build am I testing" can never be ambiguous again.
+#
+# Usage:
+#   deploy-doubletake [BUILT_BINARY]      run as yourself; it sudo-prompts once
+#   sudo deploy-doubletake [BINARY]       also works: the privileged step runs as
+#                                         root, everything else as the real user
+#
+# BUILT_BINARY defaults to what ~/bin/build-doubletake.sh produces.
+set -euo pipefail
+
+# Running the whole script under sudo would make $HOME=/root, so the build
+# script, the daemon binary and `systemctl --user` would all point at root and
+# fail. Resolve the real user once and use it for everything unprivileged.
+REAL_USER="${SUDO_USER:-$(id -un)}"
+REAL_HOME="$(getent passwd "$REAL_USER" | cut -d: -f6)"
+if [ -z "$REAL_HOME" ] || [ ! -d "$REAL_HOME" ]; then
+	echo "deploy-doubletake: cannot resolve home for user $REAL_USER" >&2
+	exit 1
+fi
+
+INSTALLED=/usr/bin/doubletake
+DAEMON_BIN="$REAL_HOME/bin/doubletake-fork"
+
+# as_user runs an unprivileged command as the real user, whether or not this
+# script is already running as them. PATH and XDG_RUNTIME_DIR are set
+# explicitly: sudo/runuser reset PATH to a minimal default (which loses
+# Linuxbrew and therefore `go`), and systemctl --user needs the desktop
+# session's user bus.
+#
+# The real user's PATH is read from their login shell, not inherited from a
+# root context, so a sudo invocation builds with the same toolchain a normal
+# shell would use.
+real_user_path() {
+	if [ "$(id -un)" = "$REAL_USER" ]; then
+		printf '%s' "$PATH"
+	else
+		runuser -u "$REAL_USER" -- bash -lc 'printf %s "$PATH"' 2>/dev/null \
+			|| printf '%s' "/usr/local/bin:/usr/bin:/bin"
+	fi
+}
+
+as_user() {
+	local user_path
+	user_path="$(real_user_path)"
+	if [ "$(id -un)" = "$REAL_USER" ]; then
+		"$@"
+	else
+		runuser -u "$REAL_USER" -- env \
+			"PATH=$user_path" \
+			"HOME=$REAL_HOME" \
+			"XDG_RUNTIME_DIR=/run/user/$(id -u "$REAL_USER")" "$@"
+	fi
+}
+
+# as_root runs one command with root rights without re-reading $HOME.
+as_root() {
+	if [ "$(id -u)" = 0 ]; then
+		"$@"
+	else
+		sudo "$@"
+	fi
+}
+
+BUILT="${1:-}"
+if [ -z "$BUILT" ]; then
+	echo "building as $REAL_USER..." >&2
+	out="$(as_user "$REAL_HOME/bin/build-doubletake.sh")"
+	BUILT="$(printf '%s\n' "$out" | sed -n 's/^built: //p' | tail -n1)"
+	if [ -z "$BUILT" ]; then
+		echo "deploy-doubletake: build output did not name a binary:" >&2
+		printf '%s\n' "$out" >&2
+		exit 1
+	fi
+fi
+
+if [ ! -x "$BUILT" ]; then
+	echo "deploy-doubletake: $BUILT is not an executable" >&2
+	exit 1
+fi
+
+want="$(sha256sum "$BUILT" | cut -d' ' -f1)"
+echo "source: $BUILT ($want)"
+
+# Daemon binary first: it needs no privilege, so declining the sudo prompt
+# below still leaves the daemon on a build we know about.
+if [ -w "$(dirname "$DAEMON_BIN")" ]; then
+	install -m755 "$BUILT" "$DAEMON_BIN"
+else
+	as_root install -m755 -o "$REAL_USER" -g "$(id -gn "$REAL_USER")" "$BUILT" "$DAEMON_BIN"
+fi
+
+if [ "$(sha256sum "$INSTALLED" 2>/dev/null | cut -d' ' -f1)" != "$want" ]; then
+	echo "installing $INSTALLED..."
+	as_root install -m755 "$BUILT" "$INSTALLED"
+fi
+
+status=0
+for f in "$INSTALLED" "$DAEMON_BIN"; do
+	got="$(sha256sum "$f" 2>/dev/null | cut -d' ' -f1)"
+	if [ "$got" = "$want" ]; then
+		printf 'ok   %s\n' "$f"
+	else
+		printf 'DRIFT %s (%s)\n' "$f" "${got:-missing}"
+		status=1
+	fi
+done
+
+# The user unit belongs to the desktop session, not to root.
+as_user systemctl --user restart doubletake
+echo "daemon: $(as_user systemctl --user is-active doubletake)"
+
+"$INSTALLED" --version
+exit "$status"

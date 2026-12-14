@@ -762,6 +762,26 @@ how a CLI cast behaves versus a daemon cast.
 verifies the hashes match, restarts the daemon and prints each consumer's
 version. Use it instead of `install` + `systemctl restart` by hand.
 
+Both scripts are versioned in the fork as `scripts/build-doubletake.sh` and
+`scripts/deploy-doubletake`; `~/bin/` holds the copies that get run.
+
+Invoke `deploy-doubletake` **as yourself** (`~/bin/deploy-doubletake`); it
+prompts once for sudo at the `/usr/bin` step. `sudo deploy-doubletake` also
+works now that the script resolves the real user, but it needs care:
+
+- `sudo` makes `$HOME=/root`, so the old script looked for
+  `/root/bin/build-doubletake.sh` and failed outright.
+- `runuser` resets `PATH` to a bare `/usr/bin:/bin`, which loses Linuxbrew and
+  therefore `go` (`build-doubletake.sh: go: command not found`).
+- `systemctl --user` under sudo needs `XDG_RUNTIME_DIR=/run/user/<uid>` to find
+  the desktop session's user manager.
+
+The deploy script now pins `REAL_USER`/`REAL_HOME` from `SUDO_USER`, builds
+with the real user's login-shell `PATH`, and `build-doubletake.sh` additionally
+self-heals by locating `go` in Linuxbrew, `/usr/local/go` or `~/.local/bin`
+before failing. A bare `go: command not found` therefore means the toolchain is
+absent, not that the environment was lost.
+
 The unit is deliberately still on `~/bin/doubletake-fork` (no sudo needed for a
 daemon-only fix). Switching the unit to `/usr/bin/doubletake` is fine only
 after `deploy-doubletake` has run; pointing it at a stale `/usr/bin` build
