@@ -802,3 +802,44 @@ The proper shape is not another timeout tweak:
    bitstream, so this needs no new SETUP - see P5).
 
 Until then, `-hdr` is honest but best-effort for URL sources.
+
+### 6.11 macOS deploy (2026-12-14)
+
+`scripts/deploy-doubletake-macos` mirrors the Fedora deploy on the personal Mac
+(`ssh prsnl`, macOS 15.6 arm64). The layout there is **not** a copy of Fedora's:
+
+| | Fedora | macOS (prsnl) |
+|---|---|---|
+| daemon binary | `~/bin/doubletake-fork` | `/opt/homebrew/bin/doubletake` |
+| CLI binary | `/usr/bin/doubletake` (sudo) | same file as the daemon |
+| supervisor | systemd user unit | none - started by hand, reparents to PID 1 |
+| restart | `systemctl --user restart` | `kill` + `nohup ... -daemonize` |
+| build | CGO + downloaded RPM sysroot | CGO + Homebrew gstreamer |
+
+Details worth keeping:
+
+- `/opt/homebrew/bin/doubletake` is a **hand-copied build, not a Cellar
+  formula**. `brew` will not manage or overwrite it, and it is user-writable,
+  so there is no sudo step.
+- There is **no LaunchAgent** for the daemon: `launchctl list` shows nothing and
+  no plist references it. It is started by hand and reparents to `launchd`
+  (PID 1), so **a reboot silently loses the daemon**. The deploy script
+  restarts it the same way rather than inventing an agent; a real LaunchAgent is
+  still the better long-term fix.
+- Builds must be `CGO_ENABLED=1`. Homebrew gstreamer is present and linked
+  (`otool -L` shows the four libgst dylibs); a CGO-free build runs the daemon
+  but loses all casting, which looks like success until you try to cast.
+- The script injects the same ldflags as Fedora's, otherwise `--version` prints
+  a bare `devel`.
+- Usage: `deploy-doubletake-macos [BINARY]`, or `--check` to report only. Run
+  `--check` first; it changes nothing.
+
+**The SwiftBar plugin was living in `/tmp/doubletake.5s.sh`**, so it did not
+survive a reboot (and `/tmp` had already been cleared once earlier in this
+project). It is now committed as `extras/doubletake.5s.sh`, and the deploy
+script installs it to
+`~/Library/Application Support/SwiftBar/Plugins/doubletake.5s.sh`.
+
+Verified on prsnl: `doubletake v0.7.0-36-g8e5a934`, daemon running and
+answering `ctl status`, GStreamer linked (4 libgst dylibs), plugin installed to
+the persistent directory.
