@@ -1,0 +1,146 @@
+#!/usr/bin/env bash
+# Deploy a doubletake build on macOS, mirroring ~/bin/deploy-doubletake on Fedora:
+# one build, every consumer, hashes compared, daemon restarted.
+#
+# Usage on the Mac:
+#   deploy-doubletake-macos              build, then deploy
+#   deploy-doubletake-macos <BINARY>     deploy an existing build
+#   deploy-doubletake-macos --check      report only, change nothing
+#
+# macOS layout (verified on prsnl, macOS 15.6 arm64):
+#   /opt/homebrew/bin/doubletake         the binary the daemon runs, hand-copied
+#                                        into Homebrew's bin (NOT a Cellar formula)
+#   ~/.local/bin/doubletake-cast         dt-cast (mpv shim / CLI caster)
+#   ~/doubletake                         the checkout
+#   /tmp/doubletake.5s.sh                SwiftBar menu-bar plugin (ephemeral!)
+#
+# There is no launchd agent for the daemon here: it is started by hand and
+# reparents to PID 1, so a reboot silently loses it. This script restarts it
+# the same way rather than inventing a LaunchAgent.
+#
+# The Fedora script's sudo step has no equivalent: /opt/homebrew/bin is writable
+# by the user (no root copy to keep in sync).
+set -euo pipefail
+
+CHECK=0
+case "${1:-}" in
+	--check|-n) CHECK=1; shift ;;
+esac
+
+if [ "$(uname -s)" != "Darwin" ]; then
+	echo "deploy-doubletake-macos: for macOS only (uname -s is $(uname -s))" >&2
+	exit 1
+fi
+
+REAL_HOME="$HOME"
+SRC="${DT_SRC:-$REAL_HOME/doubletake}"
+
+# Where the daemon binary lives (the thing `doubletake` resolves to).
+DAEMON_BIN="${DT_DAEMON_BIN:-/opt/homebrew/bin/doubletake}"
+CAST_BIN="$REAL_HOME/.local/bin/doubletake-cast"
+SWIFTBAR_PLUGIN="${DT_SWIFTBAR_PLUGIN:-$REAL_HOME/Library/Application Support/SwiftBar/Plugins/doubletake.5s.sh}"
+
+run() {
+	if [ "$CHECK" = 1 ]; then
+		printf 'would: %s\n' "$*"
+	else
+		"$@"
+	fi
+}
+say() { printf '%s\n' "$*"; }
+
+# Find the running daemon by process name, not by pid file: there isn't one.
+daemon_pids() { pgrep -f 'doubletake -daemonize' 2>/dev/null || true; }
+
+BUILT="${1:-}"
+if [ -z "$BUILT" ]; then
+	echo "building in $SRC..." >&2
+	if [ ! -d "$SRC/cmd/doubletake" ]; then
+		echo "deploy-doubletake-macos: no checkout at $SRC (set DT_SRC)" >&2
+		exit 1
+	fi
+	if ! command -v go >/dev/null 2>&1; then
+		for c in /opt/homebrew/bin /usr/local/go/bin "$REAL_HOME/go/bin"; do
+			[ -x "$c/go" ] && { PATH="$c:$PATH"; export PATH; break; }
+		done
+	fi
+	if ! command -v go >/dev/null 2>&1; then
+		echo "deploy-doubletake-macos: no go on PATH (looked in Homebrew and /usr/local/go)" >&2
+		exit 1
+	fi
+	# CGO_ENABLED=1: media playback and the GStreamer audio/video graph need it,
+	# and Homebrew gstreamer is present here. A CGO-free build would run the
+	# daemon but silently lose casting, which is the whole point.
+	BUILT="$SRC/doubletake.new"
+	if [ "$CHECK" = 1 ]; then
+		say "would: cd $SRC && CGO_ENABLED=1 go build -o $BUILT ./cmd/doubletake"
+	else
+		( cd "$SRC" && CGO_ENABLED=1 go build -o "$BUILT" ./cmd/doubletake )
+	fi
+fi
+
+if [ "$CHECK" = 0 ] && { [ -z "$BUILT" ] || [ ! -x "$BUILT" ]; }; then
+	echo "deploy-doubletake-macos: build produced no executable at ${BUILT:-<none>}" >&2
+	exit 1
+fi
+
+want=""
+if [ "$CHECK" = 0 ]; then
+	want="$(shasum -a 256 "$BUILT" | cut -d' ' -f1)"
+	say "source: $BUILT ($want)"
+	for t in "$DAEMON_BIN"; do
+		if [ "$BUILT" -ef "$t" ]; then
+			echo "deploy-doubletake-macos: $BUILT is already the deploy target; build elsewhere" >&2
+			exit 1
+		fi
+	done
+fi
+
+# Stop the daemon before replacing its binary so a half-written file can never
+# be exec'd mid-run.
+pids="$(daemon_pids)"
+if [ -n "$pids" ]; then
+	say "stopping daemon (pids: $(printf '%s ' $pids))"
+	[ "$CHECK" = 1 ] && say "would: kill $pids" || kill $pids 2>/dev/null || true
+	[ "$CHECK" = 1 ] || sleep 1
+fi
+
+run install -m755 "$BUILT" "$DAEMON_BIN"
+
+if [ "$CHECK" = 0 ]; then
+	got="$(shasum -a 256 "$DAEMON_BIN" | cut -d' ' -f1)"
+	if [ "$got" = "$want" ]; then
+		say "ok     $DAEMON_BIN"
+	else
+		say "DRIFT  $DAEMON_BIN ($got)"
+		exit 1
+	fi
+fi
+
+# Restart detached from this shell. -timing ntp matches the Fedora daemon: the
+# LG advertises PTP but does not complete it (handover 1.1).
+if [ "$CHECK" = 1 ]; then
+	say "would: nohup $DAEMON_BIN -daemonize -timing ntp &"
+else
+	nohup "$DAEMON_BIN" -daemonize -timing ntp >/tmp/doubletake-daemon.log 2>&1 &
+	sleep 2
+	newpids="$(daemon_pids)"
+	if [ -n "$newpids" ]; then
+		say "daemon: running (pids: $(printf '%s ' $newpids))"
+	else
+		say "daemon: NOT running - see /tmp/doubletake-daemon.log"
+		tail -n 10 /tmp/doubletake-daemon.log 2>/dev/null || true
+	fi
+	"$DAEMON_BIN" --version
+fi
+
+# The SwiftBar plugin lives in /tmp and is therefore lost on reboot. If a copy
+# exists in the checkout, install it to the plugin directory instead.
+if [ -f "$SRC/extras/doubletake.5s.sh" ]; then
+	run mkdir -p "$(dirname "$SWIFTBAR_PLUGIN")"
+	run install -m755 "$SRC/extras/doubletake.5s.sh" "$SWIFTBAR_PLUGIN"
+	say "swiftbar plugin: $SWIFTBAR_PLUGIN"
+else
+	say "note: no extras/doubletake.5s.sh in the checkout; SwiftBar plugin not updated"
+	say "      (current plugin is /tmp/doubletake.5s.sh, which does not survive reboot)"
+fi
