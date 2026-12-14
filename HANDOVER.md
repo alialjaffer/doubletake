@@ -843,3 +843,50 @@ script installs it to
 Verified on prsnl: `doubletake v0.7.0-36-g8e5a934`, daemon running and
 answering `ctl status`, GStreamer linked (4 libgst dylibs), plugin installed to
 the persistent directory.
+
+### 6.12 Audio encryption review (Opus consultation, 2026-12-14)
+
+An Opus second opinion (via `claude -p --model opus` on the work Mac) ranked
+silent-audio causes, with "wrong encryption key or nonce" first. That was
+checked against the code and against the public AirPlay 2 wire format, and it
+is **not** the cause:
+
+- **The audio key IS sent.** `audioChaChaKey` (32 random bytes) goes into the
+  audio stream descriptor as `shk` (`mirror.go` -> `addScreenAudioStreamFields`,
+  called with `audioChaChaKey`). The comment on `deriveChaChaKey` that says
+  "not RTP audio" refers to the *video* DataStream HKDF path, not to audio
+  having no key.
+- **The cipher is right.** `newAudioChaCha64AEAD` -> `aead.NewCipher` uses the
+  8-byte-nonce, 64-bit-counter ChaCha20-Poly1305, i.e. AirPlay's
+  `chacha20_poly1305_init_64x64`.
+- **The AAD is right.** `audioChaChaAAD` returns `header[4:12]`, i.e.
+  `rtp_timestamp::32 <> ssrc::32`, matching owntone / airplay2-rs / the Elixir
+  AirPlay.V2.Crypto docs.
+- **The nonce is right in practice.** `defaultAudioChaChaNonceMode()` is
+  `counter`, and the reference format is `seq`. These are equivalent here
+  because the counter only advances when a packet is built with no
+  `reuseNonce`, so counter == seq at all times, and RFC 2198 redundancy reuses
+  the nonce without advancing. (Documented reference format:
+  nonce = `<<0::32, seq::little-16, 0::48>>`, trailer = `<<seq::little-16,
+  0::48>>`; ours is the same 8 bytes whenever counter == seq.)
+
+**New suspect, unverified: volume is never sent on this TV.** The LG reports
+`initialVolume: unavailable` (`volumeControlType: 3`). `receiverVolumeFromInfo`
+then returns `known: false`, and `needsInitialSend()` requires `s.known`, so
+**no SET_PARAMETER volume is sent at all**. Whether the receiver then plays at
+some previous/zero volume is unknown - the TV's own volume UI is a strong
+alternative explanation, since it is per-input and this input may never have
+been set.
+
+Test to run with the TV awake, cheapest first:
+
+1. `ctl volume 192.168.8.182 -20` during a cast, then listen. If sound appears,
+   the missing initial volume send is the bug.
+2. `-no-video` (audio-only) with a 1 kHz tone: distinguishes "audio path broken"
+   from "audio fine but inaudible".
+3. Opus's receiver-side check: cast the same content from an iPhone or the Mac
+   using Apple's own sender. If that is also silent, it is the TV; if it has
+   sound, it is us.
+
+Do not re-derive 6.12 from Opus's answer alone: it could not read this fork, so
+its "wrong key/nonce" ranking was general advice, and it was wrong here.
