@@ -72,10 +72,12 @@ as_root() {
 BUILT="${1:-}"
 if [ -z "$BUILT" ]; then
 	echo "building as $REAL_USER..." >&2
-	out="$(as_user "$REAL_HOME/bin/build-doubletake.sh")"
-	BUILT="$(printf '%s\n' "$out" | sed -n 's/^built: //p' | tail -n1)"
-	if [ -z "$BUILT" ]; then
-		echo "deploy-doubletake: build output did not name a binary:" >&2
+	# Build to a staging path, not build-doubletake.sh's own default output
+	# (~/bin/doubletake-fork): that is DAEMON_BIN, and installing a file onto
+	# itself fails with "are the same file".
+	BUILT=/tmp/doubletake-deploy
+	if ! out="$(as_user "$REAL_HOME/bin/build-doubletake.sh" "$BUILT")"; then
+		echo "deploy-doubletake: build failed" >&2
 		printf '%s\n' "$out" >&2
 		exit 1
 	fi
@@ -85,6 +87,15 @@ if [ ! -x "$BUILT" ]; then
 	echo "deploy-doubletake: $BUILT is not an executable" >&2
 	exit 1
 fi
+
+# Refuse a source that is already a deploy target: `install` would either be a
+# no-op or fail with "are the same file".
+for target in "$DAEMON_BIN" "$INSTALLED"; do
+	if [ "$BUILT" -ef "$target" ]; then
+		echo "deploy-doubletake: $BUILT is already a deploy target; build elsewhere" >&2
+		exit 1
+	fi
+done
 
 want="$(sha256sum "$BUILT" | cut -d' ' -f1)"
 echo "source: $BUILT ($want)"
