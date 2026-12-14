@@ -7,3 +7,6 @@
 /SHA256SUMS
 __pycache__/
 *.pyc
+
+# Build staging output from scripts/deploy-doubletake-macos
+/doubletake.new
